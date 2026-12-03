@@ -31,16 +31,26 @@ export function createPatch(db, { runId, diff, files = [], status, reason, runne
   return getPatch(db, runId, id);
 }
 
-export function updatePatchVerification(db, patchId, { status, reason, baseline, patched, runner }) {
+export function updatePatchVerification(db, patchId, { status, reason, baseline, patched, runner, evidence = null }) {
   if (!isValidPatchStatus(status)) {
     const error = new Error(`Refusing to persist unknown patch status: ${status}`);
     error.code = 'INVALID_PATCH_STATUS';
     throw error;
   }
   db.prepare(
-    `UPDATE patches SET status = ?, reason = ?, baseline_json = ?, patched_json = ?, runner = ?, updated_at = ?
+    `UPDATE patches SET status = ?, reason = ?, baseline_json = ?, patched_json = ?, runner = ?,
+                        evidence_json = ?, updated_at = ?
      WHERE id = ?`,
-  ).run(status, reason, toJson(baseline ?? null), toJson(patched ?? null), toJson(runner ?? null), nowIso(), patchId);
+  ).run(
+    status,
+    reason,
+    toJson(baseline ?? null),
+    toJson(patched ?? null),
+    toJson(runner ?? null),
+    toJson(evidence ?? null),
+    nowIso(),
+    patchId,
+  );
 }
 
 export function getPatch(db, runId, patchId) {
@@ -71,6 +81,7 @@ export function toPublicPatch(row) {
     files: fromJson(row.files_json, []),
     citations: fromJson(row.citations_json, []),
     runner: fromJson(row.runner, null),
+    evidence: fromJson(row.evidence_json, null),
     baseline: fromJson(row.baseline_json, null),
     patched: fromJson(row.patched_json, null),
     createdAt: row.created_at,

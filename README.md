@@ -1,4 +1,4 @@
-# CI Investigator
+# StackScope
 
 **An agent that reads a failed CI run, explains what broke, and proposes a patch — where the backend decides whether any of it is true.**
 
@@ -139,7 +139,7 @@ The model answers with a JSON object: a summary, a root cause, a category, a con
 | Provider | Selected when | Behaviour |
 |---|---|---|
 | `live` | `LLM_MODE=live` and a key is configured | Calls Gemini with the bounded tool loop. Transient failures (408/429/5xx) are retried with a growing delay, then the configured fallback model is tried once. |
-| `replay` | `LLM_MODE=replay` (the default) | Serves a recorded response from `fixtures/recordings/` or the runtime cache. A recording whose log hash does not match is replayed with a warning. |
+| `replay` | `LLM_MODE=replay` (the default) | Serves a recorded response from `fixtures/recordings/` or the runtime cache. Replay checks the versioned input key. Shipped fixture references normalize volatile transcript timings and Node internal frames. Their original capture model is attribution and the replay key identifies the fixture reference profile. |
 | `offline` | No recording matches | A built-in heuristic reasoner. It localises the fault and quotes the line. It never proposes a patch, because writing the fix is the one thing a heuristic genuinely cannot do. |
 
 **Where it lives:** `backend/src/agent/provider.js`.
@@ -190,17 +190,20 @@ A proposed diff is applied to a fresh copy of the checkout and then judged by ru
 | Execution is not permitted | `APPLIES_CLEANLY` | `EXECUTION_DISABLED` |
 | Dependency installation failed | `APPLIES_CLEANLY` | `SETUP_FAILED` |
 | The baseline run timed out | `APPLIES_CLEANLY` | `BASELINE_TIMEOUT` |
+| The sandbox did not reproduce the GitHub CI failure | `APPLIES_CLEANLY` | `BASELINE_FAILURE_MISMATCH` |
 | The baseline run already passed | `APPLIES_CLEANLY` | `BASELINE_ALREADY_PASSING` |
 | The patched run timed out | `APPLIES_CLEANLY` | `PATCHED_TIMEOUT` |
 | The patched run still failed | `APPLIES_CLEANLY` | `PATCHED_FAILED` |
-| The patch changes a test file | `UNVERIFIED` | `PATCH_MODIFIES_TESTS` |
-| The baseline failed and the patched run passed | `VERIFIED` | — |
+| The patch changes a test file and needs acknowledgement | `UNVERIFIED` | `PATCH_MODIFIES_TESTS` |
+| An acknowledged test change passes in the sandbox | `APPLIES_CLEANLY` | `PATCH_MODIFIES_TESTS` |
+| The patched output does not confirm tests ran | `APPLIES_CLEANLY` | `PATCHED_TESTS_UNCONFIRMED` |
+| The baseline reproduced the failure and the patched tests passed | `VERIFIED` | — |
 
 The baseline and the patched run use the *identical* argv. Both exit codes are persisted with the patch, so the claim can be re-read later rather than taken on trust.
 
-A patch that changes a **test file** is refused. The test is what the result is measured against, so a patch that rewrites the test to make it pass would turn "the fix works" into "the test was rewritten" — a `VERIFIED` that means nothing. The status is `UNVERIFIED` with the reason `PATCH_MODIFIES_TESTS`.
+For GitHub runs, verification compares the observed baseline category and failure signature to the imported CI log. The baseline and patched output must identify the same failing cases and show those cases passing after the patch. Node spec and TAP result lines are supported. Results that omit case names remain inconclusive. Test edits require acknowledgement before the patched phase and remain insufficient for `VERIFIED`.
 
-**How the user interacts with it:** the run detail page shows the verification badge, the reason the backend gave, the diff, and the timeline. The "run this project's test command" checkbox on the dashboard is the per-run half of the execution consent.
+The run detail page shows the backend verification status, process evidence, diff and timeline. It provides separate controls for execution consent, test-change acknowledgement and revalidating the existing patch.
 
 **Where it lives:** `backend/src/patch/apply.js` (containment and all-or-nothing application) and `backend/src/patch/verify.js` (the decision table).
 
@@ -212,7 +215,7 @@ Four adapters are tried in priority order, and the first one that both recognise
 
 | Priority | Adapter | Command it resolves |
 |---|---|---|
-| 10 | `vitest` | `npx --no-install vitest run` (requires `vitest` in the manifest) |
+| 10 | `vitest` | Runs the declared Vitest dependency through npm, Yarn or pnpm |
 | 20 | `jest` | `<package-manager> test` (requires `jest` in the manifest and evidence the suite runs through Jest) |
 | 30 | `node-test-runner` | `node --test --test-reporter=spec` |
 | 40 | `node-npm-test` | `<package-manager> test` (the fallback) |
@@ -221,47 +224,42 @@ Adapters produce *plans*, never executions. A plan is an argv array — never a 
 
 **Where it lives:** `backend/src/runner/registry.js` and `backend/src/runner/adapters/`.
 
-### 2.9 Isolated execution
+### 2.9 Repository execution and verification
 
-Running a checkout means running somebody else's code. A scratch directory contains the *paths*; it does not contain the *process*.
+StackScope checks whether the proposed patch applies to the original source. When the installation enables execution and the account consents for the selected run, the verifier can provision dependencies and execute the test command. An operator can grant an account ownership of a GitHub repository identity. That account can explicitly trust the identity and save its execution preference. Test-file acknowledgement is a separate action.
 
-When a Docker daemon is reachable, the command runs inside a container with:
+The runner uses Docker with either runc or gVisor (`runsc`). The test containers use a writable disposable checkout, a read-only root, a non-root user, dropped capabilities, no new privileges, CPU and memory budgets, PID limits, and bounded output. The backend runs baseline tests in a separate copy, then applies the patch and runs the same test command in the patched checkout. Test containers have networking disabled. A missing runtime prevents execution while local investigation remains available.
 
-```
-docker run --rm --network none --read-only --cap-drop ALL
-  --security-opt no-new-privileges
-  --memory 512m --cpus 1 --pids-limit 256
-  --tmpfs /tmp:rw,noexec,nosuid,size=64m
-  --volume <checkout>:/workspace:ro --workdir /workspace
-  <image> <argv…>
-```
+Dependency setup uses its own restricted Docker network and a package registry proxy that terminates installer TLS and opens validated HTTPS connections to allowed, pinned registry destinations. OpenSSL creates an ephemeral certificate and the installer receives its public half. npm, Yarn Classic, Yarn Berry and pnpm have frozen or immutable install commands with lifecycle scripts disabled. Declared versions use Corepack. Installs that cannot be contained report `DEPENDENCY_SETUP_UNSAFE`. Maven and Gradle builds can run checkout-controlled plugins, scripts and wrappers while resolving dependencies. StackScope currently supports diagnosis and patch applicability for these builds. A cleanly applying patch for a Maven or Gradle project without a supported runner receives `APPLIES_CLEANLY` with `DEPENDENCY_SETUP_UNSAFE`. Provisioning and tests stay disabled for that plan.
 
-No network, a read-only root filesystem, every capability dropped, and only the checkout mounted. When no Docker daemon is reachable the runner falls back to the local sandbox, and **the result records which one produced it** (`isolation: 'docker'` or `'local'`), so a verification result always says what executed it.
-
-Both paths spawn with `shell: false`, pass a scrubbed environment, cap the captured output at 2 MiB, and kill the child on timeout.
-
-**Where it lives:** `backend/src/runner/isolate.js` and `backend/src/runner/execute.js`.
-
-### 2.10 GitHub Actions integration
-
-A failed GitHub Actions run can be imported by pasting its URL. The import is read-only by construction — the client has exactly four methods and none of them writes.
-
-| Call | Endpoint |
+| Status | Evidence |
 |---|---|
-| Workflow run metadata | `GET /repos/{owner}/{repo}/actions/runs/{id}` |
-| The run's jobs | `GET /repos/{owner}/{repo}/actions/runs/{id}/jobs` |
-| A job's log (plain text) | `GET /repos/{owner}/{repo}/actions/jobs/{id}/logs` |
-| The source archive (gzipped tar) | `GET /repos/{owner}/{repo}/tarball/{ref}` |
+| `VERIFIED` | The backend observed a failing baseline and a passing patched command in the selected sandbox. |
+| `APPLIES_CLEANLY` | The diff applies and test evidence is unavailable or insufficient. |
+| `UNVERIFIED` | The diff could not be safely applied or validated. |
 
-Only `https://github.com/<owner>/<repo>/actions/runs/<numeric id>` is accepted, and the owner and repository are matched against GitHub's own naming rules, so a crafted URL cannot make the client talk to another host. The failing job is selected automatically; a run whose job concluded successfully is refused, because there is no failure to investigate.
+### 2.10 GitHub Repository Mode
 
-The downloaded archive goes through the same two-pass validation as every other archive — validated in full before a single byte is written.
+Paste a GitHub repository link into the dashboard. StackScope checks access, loads metadata for the repository and default branch, discovers workflows, and displays recent candidates. Each candidate includes the workflow, run ID and number, branch, SHA, event, timestamp and pull request association where supplied. The server classifies failures, in-progress runs, successes, cancellations, skipped results and unknown conclusions. Choose the run to import or track. Revisiting a saved repository loads recent candidates and previous imports for the signed-in account.
 
-Imports are **off unless `GITHUB_MODE=live`**. The default, `replay`, means nothing leaves the machine, so an import is refused with an explanation rather than quietly calling the API.
+| Link | Path after `https://github.com/OWNER/REPO` |
+|---|---|
+| Repository | The repository root |
+| Actions | `/actions` |
+| Workflow run | `/actions/runs/RUN_ID` |
+| Workflow job | `/actions/runs/RUN_ID/job/JOB_ID` |
+| Specific workflow | `/actions/workflows/WORKFLOW` |
+| Pull request | `/pull/NUMBER` |
+| Commit | `/commit/SHA` |
+| Branch or directory | `/tree/REF[/PATH]` |
+| Source file | `/blob/REF/PATH` |
+| Raw source | `https://raw.githubusercontent.com/OWNER/REPO/FULL_SHA/PATH` |
 
-A `GITHUB_TOKEN` is **required for an import to complete**, and not because the repository is private. GitHub lets an anonymous caller read a run's metadata, its jobs and its source archive, but it refuses the *job log* with a 403 — and the log is the thing the whole investigation is about. The token needs no scopes beyond `actions:read` for a public repository, and `repo` for a private one.
+Repository Mode accepts HTTPS links to configured GitHub instances and the public `www.github.com` alias. URL parsing validates the host and port, rejects traversal and credentials, and rechecks ambiguous source refs against GitHub. PR discovery uses the PR associations returned by GitHub within the recent-run window. Fork run associations omitted by GitHub may require a direct workflow link. GitHub collection requests use bounded pagination. Use Older runs or Previous runs to browse more candidate pages.
 
-**Where it lives:** `backend/src/github/client.js` and `backend/src/github/import.js`.
+Set `GITHUB_MODE=live` to enable GitHub requests. A fine-grained `GITHUB_TOKEN` needs access to the selected repository and read permissions for Contents and Actions. A classic token needs the `repo` scope for private repositories. An organization may also require SSO authorization. Add the intended StackScope account IDs from `GET /api/auth/session` to `GITHUB_PRIVATE_USER_IDS` and restart the backend. Both the server-side GitHub credential and the local grant are required. A private repository can have valid access and no Actions workflow history to import.
+
+For Enterprise Server, set `GITHUB_WEB_URL` and `GITHUB_API_URL` to the browser URL and API base, including `/api/v3` if applicable. With defaults, both point to public GitHub. Enterprise requests use the server's default API version unless `GITHUB_API_VERSION` selects a version supported by the installation. If Actions returns redirects to external storage, put the exact trusted HTTPS origins in the comma-separated `GITHUB_DOWNLOAD_ORIGINS` setting. To use several installations, define `GITHUB_ENTERPRISE_INSTANCES` as a JSON array of objects with `name`, `webUrl`, `apiUrl` and optional `apiVersion` and `downloadOrigins`. Set `GITHUB_INSTANCE_TOKENS` to a JSON object keyed by instance name. Credentials are scoped to each instance's initial API requests. Download redirects omit authorization.
 
 ### 2.11 Real-time investigation updates
 
@@ -277,7 +275,7 @@ Every run, every timeline step, every patch, every event and every audit record 
 
 ### 2.13 Authentication and per-user data isolation
 
-Sessions are HttpOnly, `SameSite=Lax` cookies carrying a signed JWT that holds nothing but a user id. Every protected request re-reads the user row, so deleting an account invalidates its sessions immediately.
+Sessions use HttpOnly, `SameSite=Lax` cookies with a signed, expiring JWT. Protected requests check account existence and revocation. Logout revokes the current token until expiry.
 
 Isolation is enforced in SQL, not in JavaScript: every run read and write carries `user_id` in its `WHERE` clause. A run belonging to somebody else answers `404`, not `403` — the difference in status codes would otherwise confirm that an id exists.
 
@@ -393,7 +391,7 @@ graph TB
     subgraph Execution
         SBX[sandbox workspace<br/>0700 · removed by id]
         REG[runner registry<br/>vitest · jest · node]
-        ISO[isolate<br/>docker · local fallback]
+        ISO[isolate<br/>Docker · gVisor]
     end
 
     subgraph External
@@ -451,7 +449,7 @@ graph TB
 | Worker | SQLite | The same connection; claims are leased, so a second process cannot double-process |
 | Worker | Model | One HTTP request per step, with the tool loop bounded |
 | Worker | Sandbox | `spawn` with `shell: false`, argv array, timeout, output cap |
-| API | GitHub | `fetch`, four read-only endpoints, optional bearer token |
+| API | GitHub | `fetch`, read-only REST calls and server-side authorization |
 
 ---
 
@@ -479,7 +477,7 @@ ci-investigator/
 │   │   │   └── verify.js              The verification decision table
 │   │   ├── runner/
 │   │   │   ├── registry.js            Adapter selection
-│   │   │   ├── execute.js             The local sandboxed executor
+│   │   │   ├── execute.js             The bounded command utility
 │   │   │   ├── isolate.js             The container runner and its fallback
 │   │   │   └── adapters/              Four Node test-runner adapters and the plan types
 │   │   ├── sandbox/
@@ -589,7 +587,7 @@ Two details are worth naming. `relativizePath` refuses to present a path outside
 
 #### `src/patch/verify.js` — the verdict
 
-`verifyDiff()` is the decision table in section 2.7. It resolves the test command, applies the diff, runs the baseline, applies the diff for real, runs the identical command again and persists both exit codes.
+`verifyDiff()` is the decision table in section 2.7. It resolves the test command, checks the proposed diff, runs the baseline on a separate copy, applies the diff, runs the identical command again and persists both exit codes.
 
 Two consents gate execution: `globalExecutionAllowed` (`ALLOW_REPO_EXECUTION`) and `executionAllowed` (the per-run consent from the UI). Without both, the engine stops at "applies cleanly" and says why.
 
@@ -601,9 +599,8 @@ The registry tries adapters in priority order. Each adapter answers two question
 
 #### `src/runner/execute.js` and `src/runner/isolate.js`
 
-`execute.js` runs a command in the local sandbox: argv array, `shell: false`, a scrubbed environment (`HOME` is the checkout, `PATH` is fixed, `CI=1`), a 2 MiB output cap and a timeout that kills the child.
+`isolate.js` runs repository commands in Docker using the configured runtime. The local command utility supports controlled fixture tests. Runtime evidence includes the exit code, duration, isolation, timeout and bounded output.
 
-`isolate.js` runs the same command inside a container, and falls back to `execute.js` when no Docker daemon is reachable. The result always carries `isolation`, and `verify.js` persists it with the exit codes.
 
 #### `src/sandbox/workspace.js` and `src/sandbox/checkout.js`
 
@@ -621,7 +618,7 @@ The registry tries adapters in priority order. Each adapter answers two question
 
 #### `src/github/client.js` and `import.js`
 
-The client is four read-only endpoints and a URL parser. The archive is buffered (capped at 100 MiB) and returned as a *factory*, because the extraction code has to read it twice — once to validate, once to extract.
+The client resolves repository links and uses read-only GitHub REST calls. The archive is buffered (capped at 100 MiB) and returned as a *factory*, because the extraction code has to read it twice — once to validate, once to extract.
 
 `import.js` chooses the failing job, downloads the log, downloads the archive, extracts it into a workspace and returns the checkout path and the log text. The run stores both, so the worker does not need to know where they came from.
 
@@ -725,13 +722,12 @@ The validator never trusts the path it is given. It resolves it against the chec
 
 ### How uncertain and environmental failures are handled
 
-The classifier can answer `environment`, and the offline reasoner's suggested fix for that category is "No code change will help: the environment the tests need is not available." A failure that cannot be reproduced in the checkout is `BASELINE_NOT_REPRODUCIBLE` rather than a verdict. A patch that cannot be applied safely is `UNVERIFIED`. In every case the system prefers a stated uncertainty to a confident wrong answer.
+The classifier can answer `environment`, and the offline reasoner's suggested fix for that category is "No code change will help: the environment the tests need is not available." A passing local baseline yields `APPLIES_CLEANLY` with `BASELINE_ALREADY_PASSING`. A patch that cannot be applied safely is `UNVERIFIED`. In every case the system prefers a stated uncertainty to a confident wrong answer.
 
 ### How replay works
 
-`LLM_MODE` defaults to `replay`. The replay provider searches two directories — the runtime cache (`config.llm.cacheDir`) and the shipped recordings in `fixtures/recordings/` — for a record whose `sourceRef` matches. An exact log-hash match wins; a recording made for different input is replayed with a warning rather than silently reused. With no recording, the offline reasoner answers.
+`LLM_MODE` defaults to `replay`. Runtime recordings match the repository identity, versioned SHA-256 checkout fingerprint, log identity, failure signature, model, provider, prompt and tool versions, and investigation settings. The fingerprint streams files and checks metadata for changes. Older fingerprints and unstable checkouts bypass the runtime cache. Bundled recordings have their own versioned key for known fixtures. It includes the source fingerprint, normalized fixture transcript and reference investigation settings. An unmatched run uses the offline reasoner.
 
-This is what lets the whole pipeline, including the verification step, run with no API key and no network call — and it is why the test suite never depends on a model.
 
 ---
 
@@ -824,7 +820,7 @@ erDiagram
 | `run_events` | The event stream. One row per event, with a per-run sequence number. |
 | `jobs` | The durable queue: the job kind, its state, the attempt count, the lease and the dedupe key. |
 | `audit_events` | The audit trail: who did what, with redacted metadata. |
-| `webhook_deliveries` | Delivery ids, for webhook idempotency. |
+| `webhook_deliveries` | Delivery IDs scoped to each GitHub installation for webhook idempotency. |
 | `schema_migrations` | Which migrations have been applied. |
 
 Indexes cover the access paths that matter: `(user_id, created_at DESC)` and `(user_id, state)` on runs, `(run_id, seq)` on steps and events, `(state, available_at)` on jobs, and a unique index on `jobs.dedupe_key` where it is not null.
@@ -858,7 +854,7 @@ All endpoints are under `/api`. Request and response bodies are JSON. Every endp
 |---|---|---|---|
 | `POST` | `/api/auth/register` | none | Create an account. Body `{ email, password }`. Passwords are at least 10 characters. Returns `201 { user }` and sets the session cookie. `409` if the email is taken. Rate limited to 10 per hour. |
 | `POST` | `/api/auth/login` | none | Exchange credentials for the session cookie. Returns `{ user }`. `401` with an identical message whether the account is unknown or the password is wrong. Rate limited to 20 per 15 minutes. |
-| `POST` | `/api/auth/logout` | optional | Clear the session cookie and audit the logout. Returns `{ ok: true }`. |
+| `POST` | `/api/auth/logout` | optional | Revoke the current token, clear the session cookie and audit the logout. Returns `{ ok: true }`. |
 | `GET` | `/api/auth/session` | required | The current user. `401` when the session is missing or invalid. |
 
 ### Investigations
@@ -898,39 +894,21 @@ Every error is the same JSON:
 
 ## 9. Installation and local setup
 
-### Prerequisites
+### Local startup
 
-- **Node.js 20 or newer** (`node --version`). The project uses `node --test`, `fs.cp` and the built-in test runner.
-- **npm 10 or newer** (ships with Node 20).
-- Docker is optional. Without a reachable Docker daemon the execution layer falls back to the local sandbox, and the result records which one ran.
-
-### Setup
+On Linux, install Node.js 20 or later, npm 9 or later, and the standard `flock` and `setsid` utilities. From the checkout run:
 
 ```bash
-git clone <repository-url>
-cd ci-investigator
-npm run setup
+./start.sh
+./start.sh status
+./start.sh logs
+./start.sh restart
+./start.sh stop
 ```
 
-`npm run setup` does four things:
+The script uses Linux procfs and process groups. It installs missing dependencies with `npm ci`, preserves existing environment files, and starts the Express server and Vite together. Open http://localhost:5173 after readiness checks pass. The backend uses its configured `PORT`, which defaults to 4000. Override either with `STACKSCOPE_BACKEND_PORT` and `STACKSCOPE_FRONTEND_PORT`. Runtime files are in `.runtime/run/` and rotating logs are in `.logs/`.
 
-1. `npm run install:all` — installs the backend and frontend dependencies.
-2. `node scripts/setup-env.js` — creates `backend/.env` from `backend/.env.example` with a freshly generated `JWT_SECRET`. It never overwrites an existing file.
-3. `npm run seed` — materialises the eight fixture projects into `fixtures/repos/`.
-4. `npm run fixtures:capture` — runs each fixture and captures its CI-shaped log into `fixtures/logs/`.
-
-### Running it
-
-Two terminals:
-
-```bash
-npm run dev:backend     # http://localhost:4000
-npm run dev:frontend    # http://localhost:5173
-```
-
-The Vite dev server proxies `/api` to the backend, so the session cookie stays first-party and `credentials: 'include'` behaves exactly as it will in production behind one origin.
-
-Open <http://localhost:5173>, create an account, and start an investigation from the dashboard.
+Docker is required for repository execution. The local application starts without it. Use `npm run seed && npm run fixtures:capture` for offline fixture investigations. Set `ALLOW_REPO_EXECUTION=true` with a locally available sandbox image to enable authorized tests. `SANDBOX_RUNTIME` chooses `auto`, `docker` or `gvisor`. Set `SANDBOX_STRICT_ISOLATION=true` with `auto` to require gVisor. `SANDBOX_ALLOWED_REGISTRIES` adds administrator-approved registry hostnames.
 
 ### Every command
 
@@ -960,7 +938,7 @@ Most of the settings are optional, and the ones that are commented out in `.env.
 | Let the model call the live API | `LLM_MODE=live` and `GEMINI_API_KEY=…` | `GEMINI_API_KEY` alone is not enough: the mode still defaults to `replay` |
 | Verify a patch against a real test run | `ALLOW_REPO_EXECUTION=true` **and** tick the box on the run | the installation-wide flag is only half of it; the per-run consent is the other half |
 | Import a failed GitHub Actions run | `GITHUB_MODE=live` and `GITHUB_TOKEN=…` | the token is needed for the job log, not just for private repositories |
-| Import a private repository | `GITHUB_MODE=live` and a token with the `repo` scope | |
+| Import a private repository | `GITHUB_MODE=live`, a repository credential with Contents and Actions read access, and a local account grant in `GITHUB_PRIVATE_USER_IDS` | |
 | Deploy it | `NODE_ENV=production` and a real `JWT_SECRET` | the server refuses to start without them |
 | Put it behind a different frontend origin | `FRONTEND_ORIGIN=https://your-host` | |
 | Change the port | `PORT=…` **and** `VITE_API_TARGET` in `frontend/.env` | changing one without the other breaks the dev proxy |
@@ -972,11 +950,11 @@ Two of these deserve a note.
 
 **`GITHUB_MODE` defaults to `replay`, and in that mode an import is refused** — with an explanation, not a silent network call. The default means "nothing leaves this machine", and the code honours that.
 
-**`GITHUB_WEBHOOK_SECRET` does not exist.** There is no webhook endpoint in the application: the schema has a `webhook_deliveries` table for delivery-id deduplication, but nothing writes to it. The setting was removed rather than left in place as a placeholder for something that is not there.
+### Signed GitHub notifications
 
-### About webhooks
+With `GITHUB_MODE=live`, set `GITHUB_WEBHOOK_SECRET` for the primary GitHub instance and configure a repository webhook at the public HTTPS URL for `POST /api/webhooks/github`. Select the `application/json` content type, keep TLS verification enabled and subscribe to workflow run events. For an additional instance, set a distinct secret in the `GITHUB_INSTANCE_WEBHOOK_SECRETS` JSON map and use `POST /api/webhooks/github/<instance-name>`.
 
-Nothing in the application receives a webhook. An investigation is started by a person, from the dashboard, and the GitHub integration is a *pull*: the app reads a run, its job log and its source archive when you ask it to. That is the whole of the GitHub surface — four read-only endpoints, and no way for the application to write to a repository.
+StackScope checks the signature over the original JSON body up to 1 MiB, deduplicates completed deliveries per instance and wakes only matching pending tracking jobs. The worker checks GitHub directly for the status and confirms the selected attempt and commit. Users select the workflow before tracking begins. Polling covers unavailable or missed webhook deliveries.
 
 ### Deploying it
 
@@ -989,9 +967,10 @@ docker compose up --build
 
 The frontend is served by nginx on port 8080 and proxies `/api` to the backend, so the browser only ever talks to one origin and the session cookie stays first-party. The backend's state — the database, the sandbox and the recording cache — lives on a named volume.
 
-The `Dockerfile` builds the frontend and the backend in one pass and runs the server as an unprivileged user. `docker-compose.yml` wires the two together and grants the backend the Docker socket, which the verification step needs to run a checkout's test command in a container.
+The existing Compose setup serves the web application and fixture investigations with repository execution disabled. Nginx binds to loopback by default and the backend runs as an unprivileged user. Put a TLS terminator in front of nginx for the production Secure session cookie.
 
-Two things to know about that socket: it gives the container the same privileges as the host, so a container escape is a host compromise; and the session cookie is marked `Secure` in production, so it is only sent over HTTPS. Put a TLS terminator in front of it for anything real.
+For repository verification, run the backend as a dedicated unprivileged service on the Linux host that runs the sandbox daemon. The backend needs Docker CLI access and OpenSSL. The daemon must see the backend's workspace and proxy mount paths at the same absolute locations. Set `ALLOW_REPO_EXECUTION=true` and choose the sandbox runtime only on that installation. The bundled Compose backend has no Docker socket mount.
+
 
 ---
 
@@ -1008,13 +987,17 @@ Every application setting is read and validated in one place (`backend/src/confi
 | `FRONTEND_ORIGIN` | In production | `http://localhost:5173` | Comma-separated list of origins allowed to send credentialed requests. In production the server refuses to start while it still points at the development server. |
 | `LLM_MODE` | No | `replay` | `live` calls the provider; `replay` serves recorded responses and makes no network call. |
 | `GEMINI_API_KEY` | With `LLM_MODE=live` | — | The key for the live provider. Required in production when the mode is `live`. |
-| `LLM_MODEL` | No | `gemini-3.8-flash` | The primary model. |
+| `LLM_MODEL` | No | `gemini-3.5-flash-lite` | The primary model. |
 | `LLM_FALLBACK_MODEL` | No | — | Tried once when the primary model is unavailable (a busy provider, an exhausted quota). |
 | `LLM_REASONING_LEVEL` | No | `low` | How hard the model should think: `minimal` \| `low` \| `medium` \| `high`. |
 | `LLM_CACHE_DIR` | No | `<repo>/.cache/llm` | Where recorded model responses are kept. A live run records what the model said, so the same input can be answered later without a network call. |
+| `GITHUB_WEBHOOK_SECRET` | No | empty | HMAC secret for optional GitHub tracking notifications. |
+| `GITHUB_INSTANCE_WEBHOOK_SECRETS` | No | empty | JSON map of distinct webhook secrets for additional configured instances. |
 | `GITHUB_MODE` | No | `replay` | `live` enables GitHub imports; `replay` refuses them, so nothing leaves the machine. |
-| `GITHUB_TOKEN` | With `GITHUB_MODE=live` | — | A personal access token with `actions:read` (public repositories) or `repo` (private ones). GitHub refuses the job log without one, so an import cannot be analysed without it. Required in production when the mode is `live`. |
+| `GITHUB_TOKEN` | With `GITHUB_MODE=live` unless a configured instance has a token | — | Server-side GitHub credential for the primary instance. It needs Contents and Actions read access to the selected repository. |
 | `GITHUB_API_URL` | No | `https://api.github.com` | The API base. Point it at a GitHub Enterprise instance to use one. |
+| `GITHUB_API_VERSION` | No | Public version or Enterprise server default | Selects the primary instance's supported REST version. |
+| `GITHUB_DOWNLOAD_ORIGINS` | No | empty | Exact HTTPS origins for primary instance storage redirects. |
 | `ALLOW_REPO_EXECUTION` | No | `false` | The installation-wide half of the execution consent. In production the executor must be a container, and the server refuses to start with this on and no container runtime available. |
 | `EXECUTION_TIMEOUT_MS` | No | `300000` | Budget for a test command. |
 | `EXECUTION_SETUP_TIMEOUT_MS` | No | `600000` | Budget for a dependency install. |
@@ -1051,49 +1034,7 @@ A variable that looks like one of this application's settings but is not recogni
 
 ## 11. Testing and evaluation
 
-**314 tests**, all of which run offline.
-
-### Running them
-
-```bash
-npm test                  # everything
-npm run test:backend      # 237 tests
-npm run test:frontend     # 77 tests
-npm run check:all         # the tests, the fixtures, the build and the evaluation
-```
-
-### Backend — 200 tests in seven suites
-
-| Suite | Tests | What it protects |
-|---|---|---|
-| `test/security.test.js` | 52 | Path traversal, symlink escapes, decompression bombs, unsafe archives. Each test builds a genuinely malicious input — a real tarball with a `../` entry, a real symlink — rather than asserting about internals. |
-| `test/analysis.test.js` | 60 | Log normalisation and failure classification against the real captured fixture logs, plus formats the fixtures do not cover (pytest, Maven, Gradle) and the Vitest frame format. |
-| `test/config.test.js` | 25 | The configuration: every default, every validation failure, and every production refusal — each one loaded in a child process with a controlled environment. |
-| `test/db.test.js` | 27 | Migrations, ownership scoping, the state machine, job leasing and recovery, event ordering, audit writes. |
-| `test/api.test.js` | 24 | The HTTP surface: registration, login, rate limiting, cross-user access, the SSE stream and its resume. |
-| `test/agent.test.js` | 20 | The provider: answer parsing, the replay fallback, the tool executor's containment, the loop's step budget. |
-| `test/verification.test.js` | 22 | Diff application, the runner registry, the verification decision table, and the GitHub import — including two runs of a real test command. |
-| `test/pipeline.test.js` | 5 | The whole pipeline, end to end, ending in a `VERIFIED` patch. |
-
-Two examples of what the assertions actually say:
-
-```js
-// A citation that quotes something the file does not contain is rejected.
-expect(report.results[0].status).toBe('WRONG_QUOTE');
-
-// Another user's run is 404, not 403: 403 would confirm the id exists.
-expect(response.status).toBe(404);
-```
-
-### Frontend — 75 tests in five suites
-
-| Suite | Tests | What it protects |
-|---|---|---|
-| `src/__tests__/components.test.jsx` | 21 | The widgets: the diff parser, log rendering as text (and the assertion that an `<img onerror=…>` in a log never becomes an element), the verification badge never inventing a status. |
-| `src/__tests__/format.test.js` | 21 | The presentation helpers. |
-| `src/__tests__/api-client.test.js` | 15 | The request pipeline, the error mapping, and the 401 signal — including that a 401 from `/auth/login` does *not* announce an expired session. |
-| `src/__tests__/constants.test.js` | 11 | The shared vocabulary, and that the run URL pattern rejects a look-alike host. |
-| `src/__tests__/app.test.jsx` | 7 | The real `App` mounted in a real router with a stubbed backend: an anonymous visitor gets the login screen and not the dashboard, a wrong password shows the server's message, and starting an investigation posts the right body. |
+Run the offline unit, component and integration suites with `npm test`. Run the full gate with `npm run check:all`. Test coverage, infrastructure prerequisites, and reproducible commands are documented in [TESTING.md](TESTING.md).
 
 ### Fixtures
 
@@ -1134,7 +1075,7 @@ bcrypt, cost 10 (4 under test, so the suite stays fast). A malformed hash is tre
 
 ### Sessions
 
-A JWT carrying only the user id, signed with an issuer and an audience, in an `HttpOnly` `SameSite=Lax` cookie that is `Secure` in production. Because the cookie is HttpOnly, an XSS bug cannot exfiltrate the session. Because the token carries nothing but an id, every authorisation decision re-reads the user row, so deleting an account invalidates its sessions immediately.
+A signed JWT carries a user ID, token ID and expiry. The cookie is HttpOnly and SameSite=Lax, with Secure enabled in production. The backend checks account existence and the revocation digest before granting access. Active SSE connections repeat that check while streaming.
 
 ### Authentication middleware
 
@@ -1170,7 +1111,7 @@ The database directory is created with mode `0700` and the database file with `0
 
 ### Secret redaction
 
-Private keys, GitHub tokens, Gemini keys, AWS key ids, Slack tokens, authorization headers, credential assignments, URL credentials and JWTs are replaced wherever they appear — in logs, in event payloads, in audit metadata, and in the excerpt handed to the model. The pino instance additionally redacts request and response headers, so a cookie never reaches a log file.
+The backend registers exact integration credential values and detects common credential patterns. Redaction applies before model requests, persistence and event streaming. Runtime subprocesses use explicit environment settings. Citations with detected credentials are omitted so retained quotes remain verbatim. Pattern coverage is limited to recognized formats.
 
 ### Safe log rendering
 
@@ -1178,9 +1119,9 @@ CI output is untrusted input. The frontend renders it as text nodes; there is no
 
 ### Execution boundaries
 
-Running a checkout means running third-party code, so it is gated twice — `ALLOW_REPO_EXECUTION` for the installation and a consent flag on the run — and it is contained three ways: a disposable workspace created with mode `0700` and removed by id, an argv array spawned with `shell: false` and a scrubbed environment, and a container with no network, a read-only root filesystem and every capability dropped. The result records which of the two runners produced it.
+Running a checkout means running third-party code, so it is gated twice — `ALLOW_REPO_EXECUTION` for the installation and a consent flag on the run — and it is contained three ways: a disposable workspace created with mode `0700` and removed by id, an argv array spawned with `shell: false` and a scrubbed environment, and a container with no network, a read-only root filesystem and every capability dropped. The result records the selected runtime and the observed process evidence.
 
-In production the container is not optional. The local fallback contains the paths a checkout can reach but not the process it can start, so a deployment with execution enabled and no container runtime refuses to start rather than running untrusted code on the host.
+Repository execution requires the configured container runtime in every environment. Production startup fails if execution is enabled and the runtime is unavailable.
 
 ### Audit trail
 

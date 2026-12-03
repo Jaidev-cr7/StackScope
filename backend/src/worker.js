@@ -23,7 +23,8 @@
 // the verification step, where a baseline run and a patched run have to
 // actually happen before anything is called VERIFIED - and that is gated on
 // ALLOW_REPO_EXECUTION as well as the per-run consent flag.
-import { cp, readFile, readdir } from 'node:fs/promises';
+import { cp, readFile, readdir, stat } from 'node:fs/promises';
+import { createHash, randomUUID } from 'node:crypto';
 import path from 'node:path';
 
 import { config } from './config.js';
@@ -33,29 +34,62 @@ import * as events from './db/repos/events.js';
 import * as steps from './db/repos/steps.js';
 import * as patches from './db/repos/patches.js';
 import * as jobsRepo from './db/repos/jobs.js';
+import * as repositories from './db/repos/repositories.js';
 import { createWorkspace, removeWorkspace, newWorkspaceLabel } from './sandbox/workspace.js';
 import { analyzeFailure } from './analysis/failure.js';
+import { importWorkflowRun } from './github/import.js';
+import { createGitHubClient } from './github/client.js';
+import { requireRepositoryAccess } from './routes/repositories.js';
+import { fromJson } from './db/repos/helpers.js';
 import { createProvider } from './agent/provider.js';
+import { fingerprintRepository } from './agent/fingerprint.js';
 import { validateCitations } from './agent/citations.js';
 import { verifyDiff } from './patch/verify.js';
 import { reason as reasonFor } from './domain/patchStatus.js';
+import { isTerminal } from './domain/runState.js';
 import { createCheckoutReader } from './sandbox/checkout.js';
-import { redactSecrets } from './security/redact.js';
+import { containsSecret, redactSecrets } from './security/redact.js';
 import { fixtureRepoPath, fixtureLogPath } from './fixtures/catalog.js';
+import { trackWorkflowRun, TRACK_RETRY_DELAY_MS, TRACK_MAX_DELAY_MS } from './tracking/workflow.js';
+
+/**
+ * Is this worker still allowed to write to the run?
+ *
+ * The lease is the worker's right to write. If it has lapsed - because the
+ * worker stalled long enough for another one to claim the job - a write from
+ * this worker would be a write from a worker that no longer owns the work.
+ * The check is done before every business-row write, not once at the start.
+ */
+function assertLeaseHeld(db, lease) {
+  if (!lease) return;
+  if (jobsRepo.holdsLease(db, lease.jobId, lease.leaseOwner)) return;
+  const error = new Error('The lease for this job expired; the run was left to the worker that owns it.');
+  error.code = 'LEASE_LOST';
+  throw error;
+}
+
+function withLease(db, lease, write) {
+  return db.transaction(() => {
+    assertLeaseHeld(db, lease);
+    return write();
+  }).immediate();
+}
 
 /** Append a timeline entry and the matching event in one place. */
-function record(db, { runId, userId, kind, title, detail = null, status = 'ok', eventType = null, payload = null }) {
-  const step = steps.addStep(db, {
-    runId,
-    userId,
-    seq: steps.nextSeq(db, runId),
-    kind,
-    title,
-    detail,
-    status,
+function record(db, { runId, userId, kind, title, detail = null, status = 'ok', eventType = null, payload = null, lease = null }) {
+  return withLease(db, lease, () => {
+    const step = steps.addStep(db, {
+      runId,
+      userId,
+      seq: steps.nextSeq(db, runId),
+      kind,
+      title,
+      detail,
+      status,
+    });
+    events.appendEvent(db, { runId, userId, type: eventType ?? 'step.discovered', payload: payload ?? { kind, title, status } });
+    return step;
   });
-  events.appendEvent(db, { runId, userId, type: eventType ?? `step.discovered`, payload: payload ?? { kind, title, status } });
-  return step;
 }
 
 /** The largest chunk of a log that is kept in the run's history. */
@@ -90,9 +124,11 @@ function findStep(db, runId, kind) {
 }
 
 /** Move the run to a new state and tell every listener about it. */
-function transition(db, { runId, userId, state, errorCode = null, errorMessage = null, failureSignature = null }) {
-  runs.updateRunState(db, userId, runId, state, { errorCode, errorMessage, failureSignature });
-  events.appendEvent(db, { runId, userId, type: 'run.state', payload: { state } });
+function transition(db, { runId, userId, state, errorCode = null, errorMessage = null, failureSignature = null, lease = null }) {
+  withLease(db, lease, () => {
+    runs.updateRunState(db, userId, runId, state, { errorCode, errorMessage, failureSignature });
+    events.appendEvent(db, { runId, userId, type: 'run.state', payload: { state } });
+  });
 }
 
 /**
@@ -101,7 +137,8 @@ function transition(db, { runId, userId, state, errorCode = null, errorMessage =
  * Exported separately from the polling loop so a test (or the API) can run a
  * single run deterministically, without a background timer.
  */
-export async function investigateRun(db, { runId, userId, overrides = {} }) {
+export async function investigateRun(db, { runId, userId, overrides = {}, lease = null, revalidation = false, signal }) {
+  signal?.throwIfAborted();
   const run = runs.getRun(db, userId, runId);
   if (!run) {
     const error = new Error('Run not found');
@@ -121,66 +158,108 @@ export async function investigateRun(db, { runId, userId, overrides = {} }) {
   // `overrides` lets a test point the worker at its own checkout and log
   // instead of the fixture material, so the pipeline can be tested without
   // depending on generated artefacts.
-  const sourceDir =
+  let sourceDir =
     overrides.sourceDir ??
     (sourceType === 'fixture' ? fixtureRepoPath(sourceRef) : importedSource?.detail);
   const logFile = overrides.logPath ?? (sourceType === 'fixture' ? fixtureLogPath(sourceRef) : null);
 
-  transition(db, { runId, userId, state: 'QUEUED' });
-  record(db, { runId, userId, kind: 'queue', title: 'Investigation queued', detail: sourceRef });
+  transition(db, { runId, userId, state: 'QUEUED', lease });
+  record(db, { runId, userId, kind: 'queue', title: 'Investigation queued', detail: sourceRef, lease });
 
-  transition(db, { runId, userId, state: 'FETCHING_SOURCE' });
+  transition(db, { runId, userId, state: 'FETCHING_SOURCE', lease });
 
   // --- 1. check the source out -------------------------------------------------
   let workspace = null;
+  let downloadedLog = null;
+  let stagedArchive = null;
+  const removeCheckout = (entry) => entry && removeWorkspace(config.sandboxRoot, entry.root, {
+    expectedId: entry.id,
+  }).catch((error) => logger.warn({ err: error, workspace: entry.id }, 'could not remove workspace'));
+  const removeCheckouts = async () => {
+    await removeCheckout(workspace);
+    if (stagedArchive && (!lease || jobsRepo.holdsLease(db, lease.jobId, lease.leaseOwner))) {
+      await removeCheckout(stagedArchive);
+    }
+  };
   try {
+    if (sourceType === 'github') {
+      const stored = repositories.repositoryForRun(db, userId, runId);
+      if (stored) requireRepositoryAccess(userId, stored);
+      if (sourceDir && !await stat(sourceDir).catch(() => null)) sourceDir = null;
+    }
+    const tracking = fromJson(run.tracking) ?? fromJson(run.source_context_json)?.workflow;
+    if (!sourceDir && sourceType === 'github' && tracking) {
+      const github = overrides.githubClient ?? createGitHubClient();
+      if (!overrides.githubClient && config.github.mode !== 'live') {
+        throw new Error('GitHub imports require live mode.');
+      }
+      const instance = github.instance(tracking.instanceId);
+      const repository = await github.getRepository(tracking);
+      requireRepositoryAccess(userId, repository);
+      if (run.github_repository_id && String(repository.id) !== run.github_repository_id) {
+        throw new Error('The original GitHub repository identity has changed.');
+      }
+      assertLeaseHeld(db, lease);
+      const runUrl = `${instance.webUrl}/${tracking.owner}/${tracking.repo}/actions/runs/${tracking.workflowRunId}`;
+      const imported = await importWorkflowRun({
+        runUrl, jobId: tracking.jobId ?? run.job_id, client: github,
+        expectedRepositoryId: run.github_repository_id,
+        expectedHeadSha: run.commit_sha,
+        expectedRunAttempt: tracking.runAttempt,
+      });
+      sourceDir = imported.checkoutPath;
+      downloadedLog = imported.logText;
+      workspace = { root: path.dirname(sourceDir), repo: sourceDir, id: imported.workspaceId };
+      withLease(db, lease, () => {
+        runs.updateRunState(db, userId, runId, 'FETCHING_SOURCE', {
+          commitSha: imported.workflowRun.headSha,
+          workflowStatus: imported.workflowRun.status,
+          workflowConclusion: imported.workflowRun.conclusion,
+          jobId: imported.job.id,
+          jobName: imported.job.name,
+        });
+        const saved = repositories.repositoryForRun(db, userId, runId);
+        if (saved) repositories.completeTrackedImport(db, userId, saved.id, runId, {
+          jobId: imported.job.id, commitSha: imported.workflowRun.headSha,
+        });
+      });
+    }
     if (!sourceDir) {
       throw new Error(`No source is available for this run (source type "${sourceType}").`);
     }
 
-    if (sourceType === 'fixture') {
-      // A fixture is copied into a fresh workspace. The *contents* of the
-      // source are copied, not the source directory itself: `fs.cp` nests a
-      // directory inside an existing destination, which would put the project
-      // one level too deep and make every path in the log stop matching.
+    if (!workspace) {
+      // Use a separate checkout for every attempt. A retried job may still
+      // have a previous worker running, so keep the staged import immutable.
+      if (sourceType === 'github' && !overrides.sourceDir) {
+        const root = path.dirname(path.resolve(sourceDir));
+        stagedArchive = { root, id: path.basename(root) };
+      }
       workspace = await createWorkspace({ root: config.sandboxRoot, label: newWorkspaceLabel(runId) });
       for (const entry of await readdir(sourceDir, { withFileTypes: true })) {
-        await cp(path.join(sourceDir, entry.name), path.join(workspace.repo, entry.name), { recursive: true });
+        await cp(path.join(sourceDir, entry.name), path.join(workspace.repo, entry.name), {
+          recursive: true, verbatimSymlinks: true,
+        });
       }
-    } else {
-      // An imported run was already downloaded into a workspace by the import
-      // service. It is used where it is rather than copied into a second
-      // workspace: copying it would leave the first one behind, and it would
-      // double the disk cost of every import for nothing.
-      //
-      // The workspace root is the parent of the checkout directory, and its
-      // id is that directory's name - which is what the removal guard checks.
-      const checkout = path.resolve(sourceDir);
-      const root = path.dirname(checkout);
-      workspace = { root, repo: checkout, id: path.basename(root) };
     }
-
-    runs.setCheckoutPath(db, userId, runId, workspace.repo);
-    events.appendEvent(db, { runId, userId, type: 'source.ready', payload: { sourceType, sourceRef } });
-    record(db, {
-      runId,
-      userId,
-      kind: 'source',
-      title: 'Source checked out',
-      detail: `${sourceRef} (${workspace.id})`,
+    withLease(db, lease, () => {
+      runs.setCheckoutPath(db, userId, runId, workspace.repo);
+      events.appendEvent(db, { runId, userId, type: 'source.ready', payload: { sourceType, sourceRef } });
+      record(db, { runId, userId, kind: 'source', title: 'Source checked out', detail: sourceRef });
     });
   } catch (error) {
-    transition(db, { runId, userId, state: 'FAILED', errorCode: 'source_unavailable', errorMessage: error.message });
-    record(db, { runId, userId, kind: 'source', title: 'Source could not be checked out', detail: error.message, status: 'failed' });
+    await removeCheckouts();
+    transition(db, { runId, userId, state: 'FAILED', errorCode: 'source_unavailable', errorMessage: error.message, lease });
+    record(db, { runId, userId, kind: 'source', title: 'Source could not be checked out', detail: error.message, status: 'failed', lease });
     return { ok: false, error };
   }
 
   try {
     // --- 2. load the CI log ----------------------------------------------------
-    transition(db, { runId, userId, state: 'INVESTIGATING' });
-    events.appendEvent(db, { runId, userId, type: 'agent.started', payload: { mode: config.llm.mode } });
+    transition(db, { runId, userId, state: 'INVESTIGATING', lease });
+    withLease(db, lease, () => events.appendEvent(db, { runId, userId, type: 'agent.started', payload: { mode: config.llm.mode } }));
 
-    let logText = null;
+    let logText = downloadedLog;
     if (logFile) {
       try {
         logText = await readFile(logFile, 'utf8');
@@ -210,7 +289,6 @@ export async function investigateRun(db, { runId, userId, overrides = {} }) {
     // reports still point at the right lines of the original log.
     logText = redactSecrets(logText);
 
-    events.appendEvent(db, { runId, userId, type: 'log.ready', payload: { bytes: logText.length } });
     record(db, {
       runId,
       userId,
@@ -223,6 +301,7 @@ export async function investigateRun(db, { runId, userId, overrides = {} }) {
       detail: capForStorage(logText),
       eventType: 'log.ready',
       payload: { bytes: logText.length },
+      lease,
     });
 
     // --- 3. analyse ------------------------------------------------------------
@@ -230,13 +309,15 @@ export async function investigateRun(db, { runId, userId, overrides = {} }) {
     // fixture that is the materialised fixture directory; the sandbox copy
     // has the same layout, so both roots are offered and the frames come out
     // repository-relative.
+    assertLeaseHeld(db, lease);
     const analysis = analyzeFailure(logText, { roots: [sourceDir, workspace.repo] });
     record(db, {
       runId,
       userId,
       kind: 'analysis',
       title: `Failure classified as ${analysis.category}`,
-      detail: analysis.signature,
+      detail: redactSecrets(analysis.signature ?? '').slice(0, 512),
+      lease,
     });
 
     // --- 4. diagnose, and check every claim ------------------------------------
@@ -246,24 +327,65 @@ export async function investigateRun(db, { runId, userId, overrides = {} }) {
     const reader = createCheckoutReader(workspace.repo);
     const files = await reader.listFiles();
 
-    const provider = createProvider();
-    const proposal = await provider.diagnose({
+    // The fingerprint of the checkout, by content.
+    //
+    // It is what the replay cache is keyed on, so it has to describe the
+    // bytes rather than the file names: two checkouts with the same layout
+    // and different contents are different repositories.
+    //
+    // When the tree changes while it is being hashed the fingerprint is not
+    // stable, and nothing is cached against it. That is the safe answer -
+    // a fingerprint that described a repository which does not exist would
+    // poison the cache.
+    const fingerprint = await fingerprintRepository(workspace.repo);
+    const contentFingerprint = fingerprint.stable ? fingerprint.fingerprint : null;
+    if (!fingerprint.stable) {
+      logger.warn(
+        { reason: fingerprint.reason, workspace: workspace.id },
+        'the checkout changed while it was being fingerprinted; the replay cache is not used for this run',
+      );
+    }
+
+    const repository = repositories.repositoryForRun(db, userId, runId);
+    assertLeaseHeld(db, lease);
+    const priorDiagnosis = revalidation ? fromJson(run.diagnosis_json, null) : null;
+    if (revalidation && !priorDiagnosis?.patch) throw new Error('The original patch is unavailable.');
+    const proposal = priorDiagnosis ?? await createProvider().diagnose({
       analysis,
+      signal,
       checkoutRoot: workspace.repo,
       logText,
       files,
       sourceRef,
+      repositoryIdentity: repository ? `${repository.instance_id}/${repository.github_repository_id ?? repository.full_name}` : run.repository ?? sourceRef,
+      fixture: sourceType === 'fixture',
       model: config.llm.model,
+      contentFingerprint,
+      failureSignature: analysis.signature ?? null,
+      logIdentity: createHash('sha256').update(logText).digest('hex'),
       readFile: reader.readFile,
       listFiles: reader.listFiles,
       searchFiles: reader.searchFiles,
     });
 
+    // Omit secret-bearing excerpts entirely. Material retained as evidence
+    // must still match the corresponding source line verbatim.
+    const citations = (proposal.citations ?? []).filter((citation) =>
+      !containsSecret(citation?.quote) && !containsSecret(citation?.file),
+    ).map((citation) => ({ ...citation, note: redactSecrets(citation?.note ?? '') }));
+    const patch = containsSecret(proposal.patch) ? null : proposal.patch;
     const diagnosis = {
-      ...proposal,
-      citations: proposal.citations ?? [],
+      summary: redactSecrets(proposal.summary ?? ''),
+      rootCause: redactSecrets(proposal.rootCause ?? ''),
+      suggestedFix: redactSecrets(proposal.suggestedFix ?? ''),
+      category: redactSecrets(proposal.category ?? ''),
+      confidence: proposal.confidence,
+      producedBy: redactSecrets(proposal.producedBy ?? ''),
+      patch,
+      citations,
     };
-    const evidence = await validateCitations(diagnosis.citations, { checkoutRoot: workspace.repo });
+    const evidence = await validateCitations(citations, { checkoutRoot: workspace.repo });
+    assertLeaseHeld(db, lease);
 
     const stored = {
       ...diagnosis,
@@ -280,27 +402,29 @@ export async function investigateRun(db, { runId, userId, overrides = {} }) {
       },
     };
 
-    runs.saveDiagnosis(db, userId, runId, stored);
-    events.appendEvent(db, {
-      runId,
-      userId,
-      type: 'agent.diagnosis',
-      payload: {
-        summary: stored.summary,
-        category: stored.category,
-        confidence: stored.confidence,
-        citations: stored.citations.length,
-        evidenceSupported: stored.evidence.supported,
-      },
-    });
-    record(db, {
-      runId,
-      userId,
-      kind: 'diagnosis',
-      title: 'Diagnosis produced',
-      detail: stored.rootCause,
-      eventType: 'agent.diagnosis',
-      payload: { category: stored.category, evidenceSupported: stored.evidence.supported },
+    withLease(db, lease, () => {
+      runs.saveDiagnosis(db, userId, runId, stored);
+      events.appendEvent(db, {
+        runId,
+        userId,
+        type: 'agent.diagnosis',
+        payload: {
+          summary: stored.summary,
+          category: stored.category,
+          confidence: stored.confidence,
+          citations: stored.citations.length,
+          evidenceSupported: stored.evidence.supported,
+        },
+      });
+      record(db, {
+        runId,
+        userId,
+        kind: 'diagnosis',
+        title: 'Diagnosis produced',
+        detail: stored.rootCause,
+        eventType: 'agent.diagnosis',
+        payload: { category: stored.category, evidenceSupported: stored.evidence.supported },
+      });
     });
 
     // --- 5. verify the proposed patch -------------------------------------------
@@ -309,98 +433,239 @@ export async function investigateRun(db, { runId, userId, overrides = {} }) {
     // If it did not, the record says so and the status is UNVERIFIED - the
     // honest answer when nothing was executed.
     let patchRecord;
-    if (proposal.patch) {
-      events.appendEvent(db, {
-        runId,
-        userId,
-        type: 'verification.started',
-        payload: { hasPatch: true },
+    if (patch) {
+      const patchIdentity = createHash('sha256').update(patch).digest('hex');
+      const executionAllowed = withLease(db, lease, () => {
+        events.appendEvent(db, { runId, userId, type: 'verification.started', payload: { hasPatch: true } });
+        runs.setValidation(db, userId, runId, 'RUNNING');
+        return executionAllowedFor(db, userId, runs.getRun(db, userId, runId));
       });
 
       const verification = await verifyDiff({
         checkoutRoot: workspace.repo,
-        diffText: proposal.patch,
-        executionAllowed: Boolean(run.allow_execution),
+        diffText: patch,
+        // The consent to execute, and the acknowledgement that a patch
+        // changes a test file, are two different decisions.
+        executionAllowed,
+        testsModifiedAcknowledged: Boolean(revalidation && run.tests_modified_ack),
         globalExecutionAllowed: overrides.globalExecutionAllowed ?? config.execution.allowed,
+        repositoryIdentity: repository ? `${repository.instance_id}/${repository.github_repository_id ?? repository.full_name}` : run.repository ?? sourceRef,
+        commitSha: runs.getRun(db, userId, runId)?.commit_sha ?? null,
+        patchIdentity,
+        expectedFailure: sourceType === 'github' ? analysis : null,
+        executeTests: overrides.executeTests,
+        chooseRuntime: overrides.chooseRuntime,
+        signal,
       });
 
-      patchRecord = patches.createPatch(db, {
-        runId,
-        diff: proposal.patch,
-        files: verification.files ?? [],
-        status: verification.status,
-        reason: verification.reason,
-        runner: verification.runner,
-        citations: stored.citations,
-      });
-      patches.updatePatchVerification(db, patchRecord.id, {
-        status: verification.status,
-        reason: verification.reason,
-        baseline: verification.baseline,
-        patched: verification.patched,
-        runner: verification.runner,
-      });
+      signal?.throwIfAborted();
+      withLease(db, lease, () => {
+        // Dependency setup and the test runs are two different phases, and the
+        // timeline says so. A failure in the first is not a failing test.
+        const provisioning = verification.evidence?.provisioning ?? null;
+        if (provisioning) {
+          record(db, {
+            runId,
+            userId,
+            kind: 'dependency_setup',
+            title:
+              provisioning.status === 'installed'
+                ? 'Dependencies installed'
+                : provisioning.status === 'skipped'
+                  ? 'Dependency installation skipped'
+                  : 'Dependency installation could not be contained',
+            detail: provisioning.message ?? provisioning.command ?? null,
+            status: provisioning.status === 'installed' ? 'ok' : 'failed',
+            eventType: 'dependency.setup',
+            payload: {
+              status: provisioning.status,
+              reasonCode: provisioning.reasonCode ?? null,
+              packageManager: provisioning.packageManager,
+              packageManagerVersion: provisioning.packageManagerVersion,
+              exitCode: provisioning.exitCode,
+              durationMs: provisioning.durationMs,
+            },
+          });
+        }
 
-      runs.saveVerification(db, userId, runId, {
-        status: verification.status,
-        reason: verification.reason,
-      });
+        record(db, {
+          runId,
+          userId,
+          kind: 'test_execution',
+          title: 'Tests executed in the sandbox',
+          detail: verification.reason,
+          status: verification.status === 'VERIFIED' ? 'ok' : 'failed',
+          eventType: 'verification.result',
+          payload: {
+            status: verification.status,
+            reasonCode: verification.reasonCode,
+            isolation: verification.baseline?.isolation ?? verification.patched?.isolation ?? null,
+          },
+        });
 
+        runs.setValidation(db, userId, runId, verification.status === 'VERIFIED' ? 'PASSED' : 'FAILED', {
+          reason: verification.reason ?? verification.reasonCode ?? null,
+        });
+
+        patchRecord = patches.createPatch(db, {
+          runId,
+          diff: patch,
+          files: verification.files ?? [],
+          status: verification.status,
+          reason: verification.reason,
+          runner: verification.runner,
+          citations: stored.citations,
+        });
+        patches.updatePatchVerification(db, patchRecord.id, {
+          status: verification.status,
+          reason: verification.reason,
+          baseline: verification.baseline,
+          patched: verification.patched,
+          runner: verification.runner,
+          evidence: verification.evidence ?? null,
+        });
+
+        runs.saveVerification(db, userId, runId, {
+          status: verification.status,
+          reason: verification.reason,
+        });
+
+        events.appendEvent(db, {
+          runId,
+          userId,
+          type: 'verification.result',
+          payload: { status: verification.status, reasonCode: verification.reasonCode },
+        });
+        record(db, {
+          runId,
+          userId,
+          kind: 'verification',
+          title: `Patch ${verification.status}`,
+          detail: verification.reason,
+          status: verification.status === 'VERIFIED' ? 'ok' : 'failed',
+        });
+      });
+    } else {
+      // No patch was proposed, so there is nothing to validate. The
+      // lifecycle is closed explicitly rather than left pending.
+      withLease(db, lease, () => {
+        runs.setValidation(db, userId, runId, 'NOT_REQUIRED', { reason: reasonFor('NO_PATCH') });
+
+        patchRecord = patches.createPatch(db, {
+          runId,
+          diff: null,
+          files: [],
+          status: 'UNVERIFIED',
+          reason: reasonFor('NO_PATCH'),
+          runner: 'none',
+          citations: stored.citations,
+        });
+      });
+    }
+
+    withLease(db, lease, () => {
       events.appendEvent(db, {
         runId,
         userId,
-        type: 'verification.result',
-        payload: { status: verification.status, reasonCode: verification.reasonCode },
+        type: 'patch.ready',
+        payload: { patchId: patchRecord.id, status: patchRecord.status },
       });
-      record(db, {
+
+      transition(db, {
         runId,
         userId,
-        kind: 'verification',
-        title: `Patch ${verification.status}`,
-        detail: verification.reason,
-        status: verification.status === 'VERIFIED' ? 'ok' : 'failed',
+        state: 'COMPLETED',
+        errorCode: analysis.errorName,
+        errorMessage: analysis.message,
+        // The failure signature comes from a log, which is untrusted input.
+        // It is scrubbed and bounded before it is stored: it is data, not a
+        // command, and it must not be able to carry a credential into the
+        // database.
+        failureSignature: redactSecrets(analysis.signature ?? '').slice(0, 512),
+        lease,
       });
-    } else {
-      patchRecord = patches.createPatch(db, {
-        runId,
-        diff: null,
-        files: [],
-        status: 'UNVERIFIED',
-        reason: reasonFor('NO_PATCH'),
-        runner: 'none',
-        citations: stored.citations,
-      });
-    }
-
-    events.appendEvent(db, {
-      runId,
-      userId,
-      type: 'patch.ready',
-      payload: { patchId: patchRecord.id, status: patchRecord.status },
+      events.appendEvent(db, { runId, userId, type: 'run.completed', payload: { state: 'COMPLETED' } });
     });
-
-    transition(db, {
-      runId,
-      userId,
-      state: 'COMPLETED',
-      errorCode: analysis.errorName,
-      errorMessage: analysis.message,
-      failureSignature: analysis.signature,
-    });
-    events.appendEvent(db, { runId, userId, type: 'run.completed', payload: { state: 'COMPLETED' } });
 
     return { ok: true, analysis, diagnosis: stored };
   } catch (error) {
-    transition(db, { runId, userId, state: 'FAILED', errorCode: 'investigation_failed', errorMessage: error.message });
-    record(db, { runId, userId, kind: 'error', title: 'Investigation failed', detail: error.message, status: 'failed' });
+    if (signal?.aborted) throw error;
+    transition(db, { runId, userId, state: 'FAILED', errorCode: 'investigation_failed', errorMessage: error.message, lease });
+    record(db, { runId, userId, kind: 'error', title: 'Investigation failed', detail: error.message, status: 'failed', lease });
     return { ok: false, error };
   } finally {
-    if (workspace) {
-      await removeWorkspace(config.sandboxRoot, workspace.root, { expectedId: workspace.id }).catch((error) => {
-        logger.warn({ err: error, workspace: workspace.id }, 'could not remove workspace');
+    await removeCheckouts();
+  }
+}
+
+/**
+ * Is this run allowed to execute repository code?
+ *
+ * The per-run consent is the usual answer. A repository the user has
+ * explicitly trusted, with the `allow` policy saved against it, is the
+ * other one - and it is a decision the user made deliberately, not something
+ * inferred from having imported the repository before. History is not trust.
+ */
+function executionAllowedFor(db, userId, run) {
+  if (run.allow_execution) return true;
+  const repository = repositories.repositoryForRun(db, userId, run.id);
+  if (!repository) return false;
+  if (!repository.trusted || !repositories.hasRepositoryOwnerGrant(userId, repository) ||
+      repository.github_repository_id !== run.github_repository_id) return false;
+  return repository.execution_policy === 'allow';
+}
+
+/**
+ * Run one tracking job.
+ *
+ * A tracked run is waiting for a workflow to finish. The job checks, and:
+ *
+ *   - the workflow is still running: the job is released for another
+ *     attempt;
+ *   - the workflow has finished: the run goes back on the queue as an
+ *     ordinary investigation;
+ *   - the attempt budget is spent, or the run is no longer available: the
+ *     run leaves the TRACKING state for TRACKING_EXPIRED. It never stays in
+ *     TRACKING for ever.
+ */
+async function runTrackingJob(db, { job, run, leaseOwner }) {
+  const lease = { jobId: job.id, leaseOwner };
+  const result = await trackWorkflowRun(db, {
+    runId: job.run_id, userId: run.user_id, job,
+    write: (callback) => withLease(db, lease, callback),
+  });
+  assertLeaseHeld(db, { jobId: job.id, leaseOwner });
+
+  if (result.outcome === 'still_running') {
+    // Released, not failed: the job is picked up again after a delay, and
+    // the attempt counter is what eventually ends the wait.
+    jobsRepo.failJob(db, job.id, new Error('the workflow run has not finished yet'), {
+      retryable: true,
+      delayMs: TRACK_RETRY_DELAY_MS, maxDelayMs: TRACK_MAX_DELAY_MS,
+      leaseOwner,
+    });
+    return;
+  }
+
+  if (result.outcome === 'finished') {
+    jobsRepo.completeJob(db, job.id, { leaseOwner });
+    return;
+  }
+
+  if (result.outcome === 'expired') {
+    jobsRepo.completeJob(db, job.id, { error: new Error('the tracked run expired'), leaseOwner });
+    return;
+  }
+
+  withLease(db, { jobId: job.id, leaseOwner }, () => {
+    const failure = jobsRepo.failJob(db, job.id, result.error, { retryable: true, delayMs: TRACK_RETRY_DELAY_MS, maxDelayMs: TRACK_MAX_DELAY_MS, leaseOwner });
+    if (failure && !failure.retried) {
+      transition(db, {
+        runId: job.run_id, userId: run.user_id, state: 'TRACKING_EXPIRED',
+        errorCode: 'tracking_attempts_exhausted', errorMessage: result.error?.message,
       });
     }
-  }
+  });
 }
 
 /**
@@ -425,21 +690,32 @@ const LEASE_RENEW_INTERVAL_MS = 60_000;
  * One job at a time, claimed with a database lease, so two workers (or a
  * worker and a restarted process) never process the same job twice.
  */
-export function startWorker({ db, pollIntervalMs = 500, leaseOwner = `worker-${process.pid}` } = {}) {
+export function startWorker({ db, pollIntervalMs = 500, leaseOwner: workerLabel = `worker-${process.pid}` } = {}) {
   let running = false;
   let wake = null;
+  let loop = null;
+  let active = null;
 
   // An interruptible sleep, so `stop()` does not have to wait out a whole
   // poll interval before the loop notices that it should end.
   const sleep = (ms) =>
     new Promise((resolve) => {
-      wake = setTimeout(resolve, ms);
+      const timer = setTimeout(resolve, ms);
+      wake = () => {
+        clearTimeout(timer);
+        resolve();
+      };
     });
 
   async function tick() {
     if (!running) return;
     try {
-      const job = jobsRepo.claimNext(db, { leaseOwner, leaseMs: LEASE_MS, kinds: ['investigate'] });
+      const leaseOwner = `${workerLabel}:${randomUUID()}`;
+      const job = jobsRepo.claimNext(db, {
+        leaseOwner,
+        leaseMs: LEASE_MS,
+        kinds: ['investigate', 'track_workflow'],
+      });
       if (!job) return;
 
       // The job row does not carry the owner; the run it belongs to does.
@@ -461,12 +737,30 @@ export function startWorker({ db, pollIntervalMs = 500, leaseOwner = `worker-${p
       }, LEASE_RENEW_INTERVAL_MS);
       renew.unref?.();
 
+      active = new AbortController();
       try {
-        const result = await investigateRun(db, { runId: job.run_id, userId: run.user_id });
+        if (job.kind === 'track_workflow') {
+          await runTrackingJob(db, { job, run, leaseOwner });
+        } else {
+          const result = await investigateRun(db, {
+            runId: job.run_id,
+            userId: run.user_id,
+            lease: { jobId: job.id, leaseOwner },
+            revalidation: Boolean(fromJson(job.payload_json)?.revalidation),
+            signal: active.signal,
+          });
 
-        if (result.ok) jobsRepo.completeJob(db, job.id);
-        else jobsRepo.completeJob(db, job.id, { error: result.error });
+          assertLeaseHeld(db, { jobId: job.id, leaseOwner });
+          if (result.ok) jobsRepo.completeJob(db, job.id, { leaseOwner });
+          else jobsRepo.completeJob(db, job.id, { error: result.error, leaseOwner });
+        }
+      } catch (error) {
+        if (!active.signal.aborted) throw error;
+        const interrupted = runs.getRunInternal(db, job.run_id);
+        if (interrupted && !isTerminal(interrupted.state)) jobsRepo.releaseLease(db, job.id, leaseOwner);
+        else jobsRepo.completeJob(db, job.id, { leaseOwner, error: interrupted?.state === 'COMPLETED' ? null : error });
       } finally {
+        active = null;
         clearInterval(renew);
       }
     } catch (error) {
@@ -478,21 +772,21 @@ export function startWorker({ db, pollIntervalMs = 500, leaseOwner = `worker-${p
     start() {
       if (running) return;
       running = true;
-      (async () => {
+      loop = (async () => {
         while (running) {
           await tick();
           if (!running) break;
           await sleep(pollIntervalMs);
         }
       })();
-      logger.info({ leaseOwner }, 'worker started');
+      logger.info({ workerLabel }, 'worker started');
     },
     async stop() {
       running = false;
-      if (wake) {
-        clearTimeout(wake);
-        wake = null;
-      }
+      wake?.();
+      wake = null;
+      active?.abort(new Error('The worker is shutting down.'));
+      await loop;
     },
   };
 }

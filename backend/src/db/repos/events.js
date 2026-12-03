@@ -42,9 +42,9 @@ function sanitizePayload(value, depth = 0) {
   if (depth > 4) return '[truncated]';
   if (Array.isArray(value)) return value.slice(0, 50).map((item) => sanitizePayload(item, depth + 1));
   if (typeof value === 'object') {
-    const out = {};
+    const out = Object.create(null);
     for (const [key, item] of Object.entries(value).slice(0, 50)) {
-      out[key] = sanitizePayload(item, depth + 1);
+      out[redactSecrets(key)] = sanitizePayload(item, depth + 1);
     }
     return out;
   }
@@ -84,7 +84,7 @@ export function toPublicEvent(row) {
   return {
     seq: row.seq,
     type: row.type,
-    payload: fromJson(row.payload_json, null),
+    payload: sanitizePayload(fromJson(row.payload_json, null)),
     createdAt: row.created_at,
   };
 }

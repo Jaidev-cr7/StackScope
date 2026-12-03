@@ -24,5 +24,9 @@
     ],
     "suggestedFix": "Multiply the price by the quantity: sum += item.price * item.quantity;",
     "patch": "diff --git a/src/cart.js b/src/cart.js\n--- a/src/cart.js\n+++ b/src/cart.js\n@@ -2,3 +2,3 @@\n   let sum = 0;\n   for (const item of items) {\n-    sum += item.price;\n+    sum += item.price * item.quantity;\n   }\n"
-  }
+  },
+  "namespace": "v3",
+  "algorithmVersion": "sha256-tree-v3",
+  "contentFingerprint": "9833f64946ea91d82b19030a6f7989bf693473efa7d694376950061e7fb38126",
+  "cacheKey": "6c3ec3b4fe64654ff535c97679b20d46ea62eb620005084c02ffb01229cd7557"
 }

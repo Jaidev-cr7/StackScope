@@ -1,5 +1,6 @@
 // Database layer: schema, ownership scoping, state machine and job leasing.
 import { describe, it, expect } from 'vitest';
+import Database from 'better-sqlite3';
 import { openDatabase, closeDb } from '../src/db/index.js';
 import { migrate, currentVersion, MIGRATIONS } from '../src/db/migrations.js';
 import * as users from '../src/db/repos/users.js';
@@ -60,6 +61,20 @@ describe('migrations', () => {
     expect(result.applied).toHaveLength(0);
     expect(result.from).toBe(result.to);
     db.close();
+  });
+
+  it('preserves previously recorded deliveries in the primary instance scope', () => {
+    const db = new Database(':memory:');
+    try {
+      MIGRATIONS[0].up(db);
+      db.prepare('INSERT INTO webhook_deliveries (delivery_id, event, action, received_at) VALUES (?, ?, ?, ?)')
+        .run('prior-delivery', 'workflow_run', 'completed', '2026-01-01T00:00:00Z');
+      MIGRATIONS.find((migration) => migration.version === 8).up(db);
+      expect(db.prepare('SELECT instance_scope, delivery_id, action FROM webhook_deliveries').get())
+        .toEqual({ instance_scope: '', delivery_id: 'prior-delivery', action: 'completed' });
+    } finally {
+      db.close();
+    }
   });
 
   it('enforces foreign keys', () => {
@@ -161,10 +176,26 @@ describe('run state machine', () => {
   });
 
   it('rejects resurrection from a terminal state', () => {
-    for (const terminal of ['COMPLETED', 'FAILED', 'CANCELLED']) {
+    // COMPLETED and CANCELLED are final: a run that finished, or that was
+    // cancelled, is not investigated again.
+    for (const terminal of ['COMPLETED', 'CANCELLED']) {
       expect(canTransition(terminal, 'INVESTIGATING')).toBe(false);
       expect(() => assertTransition(terminal, 'QUEUED')).toThrow(/Illegal run state transition/);
     }
+  });
+
+  it('allows a failed run to be retried, and nothing else', () => {
+    // A failed run is terminal for the *interface* - it has stopped, and the
+    // UI says so - but the worker retries the job it belongs to, and the
+    // retry has to be able to put the run back on the queue. Without this
+    // edge the retry throws ILLEGAL_TRANSITION on its first transition and
+    // the run stays FAILED with no explanation.
+    expect(canTransition('FAILED', 'QUEUED')).toBe(true);
+    // It is a requeue and nothing more: a failed run does not jump straight
+    // back into the investigation.
+    expect(canTransition('FAILED', 'INVESTIGATING')).toBe(false);
+    expect(canTransition('FAILED', 'COMPLETED')).toBe(false);
+    expect(canTransition('FAILED', 'PATCH_PROPOSED')).toBe(false);
   });
 
   it('rejects skipping validation', () => {
@@ -355,6 +386,36 @@ describe('job queue', () => {
     expect(claimed.state).toBe('RUNNING');
     expect(jobs.getJob(db, claimed.id).state).toBe('QUEUED');
     expect(jobs.claimNext(db, { leaseOwner: 'live-worker' })?.id).toBe(claimed.id);
+    db.close();
+  });
+
+  it('recovers an expired lease during polling and fences the old worker', () => {
+    const db = freshDb();
+    const user = seedUser(db);
+    const run = seedRun(db, user.id);
+    const { job } = jobs.enqueue(db, { runId: run.id, kind: 'investigate' });
+    expect(jobs.claimNext(db, { leaseOwner: 'old' }).id).toBe(job.id);
+    expect(jobs.recoverStaleJobs(db).total).toBe(0);
+    db.prepare("UPDATE jobs SET lease_expires_at = '2000-01-01' WHERE id = ?").run(job.id);
+
+    expect(jobs.claimNext(db, { leaseOwner: 'current' })).toMatchObject({ id: job.id, attempts: 2 });
+    expect(jobs.completeJob(db, job.id, { leaseOwner: 'old' })).toBe(0);
+    expect(jobs.failJob(db, job.id, new Error('old failure'), { leaseOwner: 'old' })).toBeNull();
+    expect(jobs.getJob(db, job.id)).toMatchObject({ state: 'RUNNING', lease_owner: 'current' });
+    db.close();
+  });
+
+  it('closes the validation lifecycle when the last worker lease expires', () => {
+    const db = freshDb();
+    const user = seedUser(db);
+    const run = runs.createRun(db, { userId: user.id, sourceType: 'fixture', sourceRef: 'cart', state: 'VALIDATING' });
+    runs.setValidation(db, user.id, run.id, 'PENDING');
+    jobs.enqueue(db, { runId: run.id, kind: 'investigate', maxAttempts: 1 });
+    jobs.claimNext(db, { leaseOwner: 'old', leaseMs: -1000 });
+
+    expect(jobs.claimNext(db, { leaseOwner: 'current' })).toBeNull();
+    expect(runs.getRun(db, user.id, run.id)).toMatchObject({ state: 'FAILED', validation: 'FAILED' });
+    expect(jobs.listJobsForRun(db, run.id)[0].state).toBe('FAILED');
     db.close();
   });
 

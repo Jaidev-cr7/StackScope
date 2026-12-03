@@ -34,8 +34,18 @@ export const REASON_CODES = Object.freeze({
     'This project uses a test ecosystem the runner does not support, so no test command could be resolved and nothing was executed.',
   SETUP_FAILED:
     'Dependency installation failed before the test command could run, so neither baseline nor patched run is a code-level result.',
+  ISOLATION_UNAVAILABLE: 'The configured container runtime is unavailable.',
+  EXECUTION_INFRASTRUCTURE: 'The container could not provide a valid test result.',
+  DEPENDENCY_SETUP_UNSAFE:
+    'Dependency installation could not be contained in an isolated environment with a restricted network, so it was not performed. Nothing was installed and nothing was executed.',
+  SETUP_TIMEOUT:
+    'Dependency installation exceeded the time limit, so the dependencies were not installed and no test run happened.',
+  CONFLICTING_LOCKFILES:
+    'The checkout has more than one package manager lockfile, so the package manager it uses could not be determined and nothing was installed.',
+  BASELINE_FAILURE_MISMATCH: 'The sandbox baseline did not reproduce the CI failure signature.',
   BASELINE_TIMEOUT: 'The baseline test run exceeded the time limit, so its exit code is not a usable result.',
   PATCHED_TIMEOUT: 'The patched test run exceeded the time limit, so its exit code is not a usable result.',
+  PATCHED_TESTS_UNCONFIRMED: 'The patched result did not confirm that tests ran.',
   PATCHED_FAILED: 'The patched test run exited non-zero, so the patch does not fix the failure.',
   INFRASTRUCTURE_FAILURE: 'The execution environment failed before producing an exit code.',
   NO_PATCH: 'The investigation produced no patch.',

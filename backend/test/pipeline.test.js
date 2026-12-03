@@ -22,38 +22,19 @@ import * as events from '../src/db/repos/events.js';
 import { investigateRun } from '../src/worker.js';
 import { config } from '../src/config.js';
 
+import { runCommand } from '../src/runner/execute.js';
+
+const fixtureExecution = {
+  chooseRuntime: async () => ({ runtime: 'fixture-test' }),
+  executeTests: async (options) => ({ ...await runCommand(options), isolation: 'fixture-test' }),
+};
+
 const repoRoot = path.resolve(fileURLToPath(new URL('../..', import.meta.url)));
 const fixtureRepo = path.join(repoRoot, 'fixtures', 'repos', '01-logic-bug');
 
 let db;
 let user;
 let scratch;
-
-/** The CI-shaped log for the fixture, built here so the test needs no artefacts. */
-async function writeLog(target) {
-  const log = [
-    '##[group]Run npm test',
-    '> 01-logic-bug@0.0.0 test',
-    '> node --test --test-reporter=spec',
-    '',
-    '✖ failing tests:',
-    '',
-    'test at test/cart.test.js:5:1',
-    '✖ cartTotal multiplies price by quantity (0.4ms)',
-    '  AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:',
-    '',
-    '  350 !== 1200',
-    '',
-    '      at TestContext.<anonymous> (file://CHECKOUT/test/cart.test.js:10:10)',
-    '      at Test.runInAsyncScope (node:async_hooks:214:14)',
-    '',
-    '##[error]Process completed with exit code 1.',
-    '##[endgroup]',
-    '',
-  ].join('\n');
-  await writeFile(target, log, 'utf8');
-  return log;
-}
 
 beforeAll(async () => {
   db = useTestDatabase();
@@ -78,10 +59,10 @@ async function makeCheckout(name) {
   await cp(fixtureRepo, checkout, { recursive: true });
 
   const logPath = path.join(scratch, name, 'ci.log');
-  const log = await writeLog(logPath);
+  const log = await readFile(path.join(repoRoot, 'fixtures', 'logs', '01-logic-bug.log'), 'utf8');
   // The log has to name the checkout the worker will actually use, or the
   // stack frames will not relativise.
-  await writeFile(logPath, log.replace('CHECKOUT', checkout), 'utf8');
+  await writeFile(logPath, log.replaceAll(fixtureRepo, checkout), 'utf8');
 
   return { checkout, logPath };
 }
@@ -102,7 +83,7 @@ describe('a run that goes all the way', () => {
     const result = await investigateRun(db, {
       runId: run.id,
       userId: user.id,
-      overrides: {
+      overrides: { ...fixtureExecution,
         sourceDir: checkout,
         logPath,
         globalExecutionAllowed: true,
@@ -147,7 +128,7 @@ describe('a run that goes all the way', () => {
     await investigateRun(db, {
       runId: run.id,
       userId: user.id,
-      overrides: { sourceDir: checkout, logPath, globalExecutionAllowed: true },
+      overrides: { ...fixtureExecution, sourceDir: checkout, logPath, globalExecutionAllowed: true },
     });
 
     const types = events.listEvents(db, run.id).map((row) => row.type);
@@ -175,7 +156,7 @@ describe('a run that goes all the way', () => {
     await investigateRun(db, {
       runId: run.id,
       userId: user.id,
-      overrides: { sourceDir: checkout, logPath, globalExecutionAllowed: true },
+      overrides: { ...fixtureExecution, sourceDir: checkout, logPath, globalExecutionAllowed: true },
     });
 
     const patch = patches.toPublicPatch(patches.listPatches(db, run.id)[0]);
@@ -202,7 +183,7 @@ describe('a run that goes all the way', () => {
     await investigateRun(db, {
       runId: run.id,
       userId: user.id,
-      overrides: { sourceDir: checkout, logPath, globalExecutionAllowed: true },
+      overrides: { ...fixtureExecution, sourceDir: checkout, logPath, globalExecutionAllowed: true },
     });
 
     const after = await readFile(path.join(checkout, 'src', 'cart.js'), 'utf8');
@@ -231,7 +212,7 @@ describe('a run that goes all the way', () => {
     await investigateRun(db, {
       runId: run.id,
       userId: user.id,
-      overrides: { sourceDir: checkout, logPath: huge },
+      overrides: { ...fixtureExecution, sourceDir: checkout, logPath: huge },
     });
 
     const step = db

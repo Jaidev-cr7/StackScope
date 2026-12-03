@@ -4,17 +4,31 @@
 // by `user_id` in the WHERE clause. The application never loads "all runs" and
 // filters in JavaScript - doing so is how cross-tenant data leaks happen, and
 // it does not scale past the demo dataset either.
+import { config } from '../../config.js';
+import { redactJson, redactSecrets } from '../../security/redact.js';
 import { newId, nowIso, toJson, fromJson, boolToInt, intToBool, placeholders } from './helpers.js';
 import { assertTransition } from '../../domain/runState.js';
 
 const SORTABLE = new Set(['created_at', 'updated_at', 'state']);
+
+const RUN_ACCESS = `(? OR NOT EXISTS (
+  SELECT 1 FROM repository_imports AS i JOIN repositories AS r ON r.id = i.repository_id
+  WHERE i.run_id = runs.id AND r.visibility IN ('private', 'internal')
+))`;
+
+export function canReadRun(db, userId, runId) {
+  return Boolean(db.prepare(`SELECT 1 FROM runs WHERE id = ? AND user_id = ? AND ${RUN_ACCESS}`)
+    .get(runId, userId, Number(config.github.privateUserIds.includes(userId))));
+}
 
 const LIST_COLUMNS = `
   id, user_id, source_type, source_ref, repository, commit_sha, workflow_run_id,
   workflow_name, workflow_status, workflow_conclusion, job_name, job_id,
   state, error_code, error_message, failure_signature, failure_category,
   verification_status, verification_reason, confidence, commit_url,
-  allow_execution, tracking, created_at, updated_at, started_at, completed_at
+  allow_execution, tracking, validation, validation_reason, tests_modified_ack,
+  github_repository_id, github_instance_id, source_context_json,
+  created_at, updated_at, started_at, completed_at
 `;
 
 export function createRun(db, input) {
@@ -25,27 +39,36 @@ export function createRun(db, input) {
        id, user_id, source_type, source_ref, repository, commit_sha,
        workflow_run_id, workflow_name, workflow_status, workflow_conclusion,
        job_name, job_id, state, failure_signature, checkout_path,
-       commit_url, allow_execution, tracking, created_at, updated_at
-     ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+       commit_url, allow_execution, tracking, validation, validation_reason,
+       tests_modified_ack, github_repository_id, github_instance_id, source_context_json, created_at, updated_at
+     ) VALUES (${Array(26).fill('?').join(',')})`,
   ).run(
     id,
     input.userId,
     input.sourceType,
-    input.sourceRef,
-    input.repository ?? null,
+    redactSecrets(input.sourceRef),
+    input.repository == null ? null : redactSecrets(input.repository),
     input.commitSha ?? null,
     input.workflowRunId ?? null,
-    input.workflowName ?? null,
+    input.workflowName == null ? null : redactSecrets(input.workflowName),
     input.workflowStatus ?? null,
     input.workflowConclusion ?? null,
-    input.jobName ?? null,
+    input.jobName == null ? null : redactSecrets(input.jobName),
     input.jobId ?? null,
     input.state ?? 'CREATED',
-    input.failureSignature ?? null,
+    input.failureSignature == null ? null : redactSecrets(input.failureSignature),
     input.checkoutPath ?? null,
-    input.commitUrl ?? null,
+    input.commitUrl == null ? null : redactSecrets(input.commitUrl),
     boolToInt(input.allowExecution),
-    input.tracking ?? null,
+    // The tracking record is JSON: it holds the coordinates of the workflow
+    // run being watched, not a scalar.
+    input.tracking === undefined || input.tracking === null ? null : toJson(input.tracking),
+    input.validation ?? null,
+    input.validationReason ?? null,
+    boolToInt(input.testsModifiedAck),
+    input.githubRepositoryId ?? null,
+    input.githubInstanceId ?? null,
+    toJson(redactJson(input.sourceContext)),
     ts,
     ts,
   );
@@ -69,12 +92,13 @@ export function listRuns(db, userId, { limit = 50, offset = 0, sort = 'created_a
   const rows = db
     .prepare(
       `SELECT ${LIST_COLUMNS} FROM runs
-       WHERE user_id = ?
+       WHERE user_id = ? AND ${RUN_ACCESS}
        ORDER BY ${column} ${direction}
        LIMIT ? OFFSET ?`,
     )
-    .all(userId, limit, offset);
-  const total = db.prepare('SELECT COUNT(*) AS count FROM runs WHERE user_id = ?').get(userId).count;
+    .all(userId, Number(config.github.privateUserIds.includes(userId)), limit, offset);
+  const total = db.prepare(`SELECT COUNT(*) AS count FROM runs WHERE user_id = ? AND ${RUN_ACCESS}`)
+    .get(userId, Number(config.github.privateUserIds.includes(userId))).count;
   return { rows, total };
 }
 
@@ -85,37 +109,57 @@ export function updateRunState(db, userId, runId, nextState, patch = {}) {
     error.code = 'NOT_FOUND';
     throw error;
   }
-  assertTransition(existing.state, nextState);
+  // Revalidation is the explicit action that can reopen a completed run.
+  if (!(patch.revalidation && existing.state === 'COMPLETED' && nextState === 'QUEUED')) {
+    assertTransition(existing.state, nextState);
+  }
 
-  const terminal = ['COMPLETED', 'FAILED', 'CANCELLED'].includes(nextState);
+  const terminal = ['COMPLETED', 'FAILED', 'CANCELLED', 'TRACKING_EXPIRED'].includes(nextState);
+
+  // The error fields belong to the *state*. A run that failed and was then
+  // retried still carried the first failure's code and message, so the UI
+  // showed a stale error next to a fresh investigation. They are cleared on
+  // every transition that is not a failure, and set on the ones that are.
+  const isFailure = ['FAILED', 'TRACKING_EXPIRED'].includes(nextState);
+  const errorCode = isFailure ? (patch.errorCode ?? existing.error_code) : null;
+  const errorMessage = isFailure ? (patch.errorMessage ?? existing.error_message) : null;
+
   db.prepare(
     `UPDATE runs SET
        state = ?,
-       error_code = COALESCE(?, error_code),
-       error_message = COALESCE(?, error_message),
+       error_code = ?,
+       error_message = ?,
        failure_signature = COALESCE(?, failure_signature),
+       commit_sha = COALESCE(?, commit_sha),
        workflow_status = COALESCE(?, workflow_status),
        workflow_conclusion = COALESCE(?, workflow_conclusion),
        job_name = COALESCE(?, job_name),
        job_id = COALESCE(?, job_id),
        updated_at = ?,
        started_at = CASE WHEN ? IS NOT NULL AND started_at IS NULL THEN ? ELSE started_at END,
-       completed_at = CASE WHEN ? = 1 THEN ? ELSE completed_at END
+       validation = CASE WHEN ? = 1 AND validation IN ('PENDING', 'RUNNING') THEN 'FAILED' ELSE validation END,
+       validation_reason = CASE WHEN ? = 1 AND validation IN ('PENDING', 'RUNNING') THEN ? ELSE validation_reason END,
+       completed_at = CASE WHEN ? = 1 THEN ? WHEN ? = 'QUEUED' THEN NULL ELSE completed_at END
      WHERE id = ? AND user_id = ?`,
   ).run(
     nextState,
-    patch.errorCode ?? null,
-    patch.errorMessage ?? null,
-    patch.failureSignature ?? null,
+    errorCode,
+    errorMessage == null ? null : redactSecrets(errorMessage),
+    patch.failureSignature == null ? null : redactSecrets(patch.failureSignature).slice(0, 512),
+    patch.commitSha ?? null,
     patch.workflowStatus ?? null,
     patch.workflowConclusion ?? null,
-    patch.jobName ?? null,
+    patch.jobName == null ? null : redactSecrets(patch.jobName),
     patch.jobId ?? null,
     nowIso(),
     patch.startedAt ?? null,
     patch.startedAt ?? null,
     terminal ? 1 : 0,
+    terminal ? 1 : 0,
+    errorMessage == null ? null : redactSecrets(errorMessage),
+    terminal ? 1 : 0,
     nowIso(),
+    nextState,
     runId,
     userId,
   );
@@ -134,7 +178,7 @@ export function saveVerification(db, userId, runId, { status, reason }) {
   db.prepare(
     `UPDATE runs SET verification_status = ?, verification_reason = ?, updated_at = ?
      WHERE id = ? AND user_id = ?`,
-  ).run(status, reason, nowIso(), runId, userId);
+  ).run(status, reason == null ? null : redactSecrets(reason), nowIso(), runId, userId);
 }
 
 export function setTracking(db, userId, runId, tracking) {
@@ -144,6 +188,44 @@ export function setTracking(db, userId, runId, tracking) {
     runId,
     userId,
   );
+}
+
+/**
+ * Move the validation lifecycle of a run.
+ *
+ * The lifecycle is PENDING -> RUNNING -> PASSED | FAILED. It exists so that
+ * a run cannot be left saying "validation pending" after it has finished:
+ * every path that ends the investigation closes it.
+ */
+export function setValidation(db, userId, runId, validation, { reason = null } = {}) {
+  db.prepare(
+    `UPDATE runs SET validation = ?, validation_reason = ?, updated_at = ?
+     WHERE id = ? AND user_id = ?`,
+  ).run(validation, reason == null ? null : redactSecrets(reason), nowIso(), runId, userId);
+  return getRun(db, userId, runId);
+}
+
+/**
+ * Acknowledge that a patch changes a test file.
+ *
+ * This is a *separate* decision from the consent to execute repository code.
+ * Acknowledging that a test changed says "I know what that means"; it does
+ * not say "run the code". Conflating the two means a user who acknowledges a
+ * test change is silently granting execution, or that a user who grants
+ * execution is silently acknowledging a test change. Neither is true.
+ */
+export function setTestsModifiedAck(db, userId, runId, acknowledged) {
+  // The stale reason is cleared with it. The reason code said "the patch
+  // changes a test file"; once the user has acknowledged that, leaving the
+  // reason in place would show a reason for a state the run is no longer in.
+  db.prepare(
+    `UPDATE runs SET
+       tests_modified_ack = ?,
+       validation_reason = CASE WHEN ? = 1 THEN NULL ELSE validation_reason END,
+       updated_at = ?
+     WHERE id = ? AND user_id = ?`,
+  ).run(boolToInt(acknowledged), boolToInt(acknowledged), nowIso(), runId, userId);
+  return getRun(db, userId, runId);
 }
 
 export function setAllowExecution(db, userId, runId, allowed) {
@@ -196,7 +278,11 @@ export function toPublicRun(row) {
     confidence: row.confidence,
     commitUrl: row.commit_url,
     executionConsent: intToBool(row.allow_execution),
+    testsModifiedAcknowledged: intToBool(row.tests_modified_ack),
+    validation: row.validation ?? null,
+    validationReason: row.validation_reason ?? null,
     tracking: fromJson(row.tracking, null),
+    sourceContext: fromJson(row.source_context_json, null),
     createdAt: row.created_at,
     updatedAt: row.updated_at,
     startedAt: row.started_at,

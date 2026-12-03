@@ -11,6 +11,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 import { applyUnifiedDiff, repairHunkHeaders } from '../src/patch/apply.js';
+import { analyzeFailure } from '../src/analysis/failure.js';
 import { verifyDiff, isTestPath } from '../src/patch/verify.js';
 import { resolvePlan } from '../src/runner/registry.js';
 import { createGitHubClient, parseRunUrl } from '../src/github/client.js';
@@ -80,6 +81,34 @@ const readFileAt = async (absolute) => {
 const writeFileAt = async (absolute, contents) => {
   await writeFile(absolute, contents, 'utf8');
 };
+
+import { runCommand } from '../src/runner/execute.js';
+
+const fixtureExecution = {
+  chooseRuntime: async () => ({ runtime: 'fixture-test' }),
+  executeTests: async (options) => ({ ...await runCommand(options), isolation: 'fixture-test' }),
+};
+
+describe('Maven and Gradle provisioning policy', () => {
+  it.each(['pom.xml', 'mvnw', 'build.gradle.kts', 'settings.gradle', 'gradlew'])(
+    'fails closed for %s after checking whether the patch applies',
+    async (marker) => {
+      const checkout = path.join(scratch, `jvm-${marker}`);
+      await mkdir(checkout);
+      await writeFile(path.join(checkout, marker), '');
+      await writeFile(path.join(checkout, 'code.txt'), 'before\n');
+      const diffText = '--- a/code.txt\n+++ b/code.txt\n@@ -1 +1 @@\n-before\n+after\n';
+      const unexpectedExecution = () => { throw new Error('Provisioning and testing must not start.'); };
+      const result = await verifyDiff({
+        diffText, checkoutRoot: checkout, sandboxRoot: scratch,
+        executionAllowed: true, globalExecutionAllowed: true,
+        chooseRuntime: unexpectedExecution, executeTests: unexpectedExecution,
+      });
+      expect(result).toMatchObject({ status: 'APPLIES_CLEANLY', reasonCode: 'DEPENDENCY_SETUP_UNSAFE', baseline: null, patched: null });
+      expect(await readFileAt(path.join(checkout, 'code.txt'))).toBe('before\n');
+    },
+  );
+});
 
 describe('applyUnifiedDiff', () => {
   it('applies a diff to the file it names', async () => {
@@ -242,6 +271,7 @@ describe('verifyDiff', () => {
     const { root, checkout } = await makeCheckout('verify-ok');
 
     const result = await verifyDiff({
+      ...fixtureExecution,
       checkoutRoot: checkout,
       diffText: FIXING_DIFF,
       executionAllowed: true,
@@ -263,6 +293,7 @@ describe('verifyDiff', () => {
     const { root, checkout } = await makeCheckout('verify-useless');
 
     const result = await verifyDiff({
+      ...fixtureExecution,
       checkoutRoot: checkout,
       diffText: USELESS_DIFF,
       executionAllowed: true,
@@ -280,6 +311,7 @@ describe('verifyDiff', () => {
     const { root, checkout } = await makeCheckout('verify-nofit');
 
     const result = await verifyDiff({
+      ...fixtureExecution,
       checkoutRoot: checkout,
       diffText: [
         '--- a/src/cart.js',
@@ -304,6 +336,7 @@ describe('verifyDiff', () => {
     const { root, checkout } = await makeCheckout('verify-disabled');
 
     const result = await verifyDiff({
+      ...fixtureExecution,
       checkoutRoot: checkout,
       diffText: FIXING_DIFF,
       executionAllowed: true,
@@ -322,6 +355,7 @@ describe('verifyDiff', () => {
     const { root, checkout } = await makeCheckout('verify-no-consent');
 
     const result = await verifyDiff({
+      ...fixtureExecution,
       checkoutRoot: checkout,
       diffText: FIXING_DIFF,
       executionAllowed: false,
@@ -352,8 +386,11 @@ describe('verifyDiff', () => {
     );
 
     const result = await verifyDiff({
+      ...fixtureExecution,
       checkoutRoot: checkout,
-      diffText: FIXING_DIFF,
+      diffText: FIXING_DIFF.replace(
+        'sum += item.price;', 'sum += item.price * item.quantity;',
+      ).replace('+    sum += item.price * item.quantity;', '+    sum += item.quantity * item.price;'),
       executionAllowed: true,
       globalExecutionAllowed: true,
       sandboxRoot: root,
@@ -381,6 +418,7 @@ describe('verifyDiff', () => {
     ].join('\n');
 
     const result = await verifyDiff({
+      ...fixtureExecution,
       checkoutRoot: checkout,
       diffText: testEdit,
       executionAllowed: true,
@@ -394,6 +432,137 @@ describe('verifyDiff', () => {
     // The baseline still ran, so the failure was real.
     expect(result.baseline.exitCode).not.toBe(0);
     expect(result.patched).toBeNull();
+  });
+
+  it('will not verify an acknowledged patch that changes the failing test', async () => {
+    const { checkout, root } = await makeCheckout('acknowledged-test-edit');
+    const testEdit = [
+      '--- a/test/cart.test.js',
+      '+++ b/test/cart.test.js',
+      '@@ -9,3 +9,3 @@',
+      '   ];',
+      '-  assert.equal(cartTotal(items), 1200);',
+      '+  assert.equal(cartTotal(items), 350);',
+      ' });',
+      '',
+    ].join('\n');
+    const result = await verifyDiff({
+      ...fixtureExecution,
+      checkoutRoot: checkout,
+      diffText: testEdit,
+      executionAllowed: true,
+      globalExecutionAllowed: true,
+      testsModifiedAcknowledged: true,
+      sandboxRoot: root,
+    });
+    expect(result).toMatchObject({
+      status: 'APPLIES_CLEANLY',
+      reasonCode: 'PATCH_MODIFIES_TESTS',
+      baseline: { exitCode: 1 },
+      patched: { exitCode: 0 },
+    });
+  });
+
+  it('requires positive test evidence after reproducing the GitHub CI failure', async () => {
+    const baseline = '✖ cart totals (1ms)\nAssertionError: expected a different total\nℹ tests 1\nℹ fail 1';
+    for (const [name, passed, status] of [
+      ['no-tests', 'Task completed.', 'APPLIES_CLEANLY'],
+      ['different-test', '✔ format currency (1ms)\nℹ tests 1\nℹ pass 1', 'APPLIES_CLEANLY'],
+      ['passed', '✔ cart totals (1ms)\nℹ tests 1\nℹ pass 1', 'VERIFIED'],
+    ]) {
+      const { checkout, root } = await makeCheckout(`github-baseline-${name}`);
+      const results = [
+        { exitCode: 1, stdout: baseline, isolation: 'fixture-test' },
+        { exitCode: 0, stdout: passed, isolation: 'fixture-test' },
+      ];
+      const result = await verifyDiff({
+        chooseRuntime: fixtureExecution.chooseRuntime,
+        executeTests: async () => results.shift(),
+        checkoutRoot: checkout,
+        diffText: FIXING_DIFF,
+        expectedFailure: analyzeFailure(baseline),
+        executionAllowed: true,
+        globalExecutionAllowed: true,
+        sandboxRoot: root,
+      });
+      expect(result.status).toBe(status);
+      expect(result.reasonCode).toBe(name === 'passed' ? null : 'PATCHED_TESTS_UNCONFIRMED');
+    }
+  });
+
+  it('requires the sandbox baseline to reproduce the CI case when the CI log supplies its identity', async () => {
+    const { checkout, root } = await makeCheckout('different-ci-test');
+    const log = (file, name) => [
+      `✖ ${name} (1ms)`, 'ℹ tests 1', 'ℹ fail 1', '',
+      '✖ failing tests:', `test at ${file}:5:1`, `✖ ${name} (1ms)`,
+      'AssertionError: expected a different total',
+    ].join('\n');
+    let calls = 0;
+    const result = await verifyDiff({
+      chooseRuntime: fixtureExecution.chooseRuntime,
+      executeTests: async () => {
+        calls += 1;
+        return { exitCode: 1, stdout: log('test/local.test.js', 'local test'), isolation: 'fixture-test' };
+      },
+      checkoutRoot: checkout, diffText: FIXING_DIFF, sandboxRoot: root,
+      expectedFailure: analyzeFailure(log('test/ci.test.js', 'CI test')),
+      executionAllowed: true, globalExecutionAllowed: true,
+    });
+    expect(calls).toBe(1);
+    expect(result).toMatchObject({ status: 'APPLIES_CLEANLY', reasonCode: 'BASELINE_FAILURE_MISMATCH', patched: null });
+  });
+
+  it('refuses ambiguous duplicate case names even when one matching name passes', async () => {
+    const { checkout, root } = await makeCheckout('github-baseline-duplicates');
+    const baseline = '✖ cart totals (1ms)\n✔ cart totals (1ms)\nAssertionError: incorrect total\nℹ tests 2\nℹ pass 1\nℹ fail 1';
+    const results = [
+      { exitCode: 1, stdout: baseline, isolation: 'fixture-test' },
+      { exitCode: 0, stdout: '✔ cart totals (1ms)\nℹ tests 1\nℹ pass 1', isolation: 'fixture-test' },
+    ];
+    const result = await verifyDiff({
+      chooseRuntime: fixtureExecution.chooseRuntime,
+      executeTests: async () => results.shift(),
+      checkoutRoot: checkout,
+      diffText: FIXING_DIFF,
+      expectedFailure: analyzeFailure(baseline),
+      executionAllowed: true,
+      globalExecutionAllowed: true,
+      sandboxRoot: root,
+    });
+    expect(result).toMatchObject({ status: 'APPLIES_CLEANLY', reasonCode: 'PATCHED_TESTS_UNCONFIRMED' });
+  });
+
+  it('refuses a runner configuration change even when the command is unchanged', async () => {
+    const { checkout, root } = await makeCheckout('changed-runner-config');
+    await writeFile(path.join(checkout, 'vitest.config.js'), 'export default { test: {} };\n');
+    const diffText = [
+      '--- a/vitest.config.js', '+++ b/vitest.config.js', '@@ -1 +1 @@',
+      '-export default { test: {} };', '+export default { test: { include: [] } };', '',
+    ].join('\n');
+    const result = await verifyDiff({
+      ...fixtureExecution, checkoutRoot: checkout, diffText, sandboxRoot: root,
+      executionAllowed: true, globalExecutionAllowed: true,
+    });
+    expect(result).toMatchObject({ status: 'UNVERIFIED', reasonCode: 'PATCH_CHANGES_TEST_COMMAND', patched: null });
+  });
+
+  it('rejects a failing sandbox baseline with a different signature from CI', async () => {
+    const { checkout, root } = await makeCheckout('different-ci-baseline');
+    const result = await verifyDiff({
+      ...fixtureExecution,
+      checkoutRoot: checkout,
+      diffText: FIXING_DIFF,
+      expectedFailure: { category: 'ASSERTION_FAILURE', signature: 'different CI failure' },
+      executionAllowed: true,
+      globalExecutionAllowed: true,
+      sandboxRoot: root,
+    });
+    expect(result).toMatchObject({
+      status: 'APPLIES_CLEANLY',
+      reasonCode: 'BASELINE_FAILURE_MISMATCH',
+      baseline: { exitCode: 1 },
+      patched: null,
+    });
   });
 
   it('recognises a test file by its directory or its name', () => {
@@ -501,6 +670,7 @@ describe('a patch that changes what the run does', () => {
     ].join('\n');
 
     const result = await verifyDiff({
+      ...fixtureExecution,
       checkoutRoot: checkout,
       diffText: packageEdit,
       executionAllowed: true,
@@ -605,6 +775,23 @@ describe('the GitHub import', () => {
     ).rejects.toMatchObject({ code: 'invalid_run_url' });
   });
 
+  it('refuses a changed workflow attempt before requesting logs or an archive', async () => {
+    const { importWorkflowRun } = await import('../src/github/import.js');
+    const client = {
+      getWorkflowRun: async () => ({
+        id: '42', repositoryId: '1', headSha: 'a'.repeat(40), runAttempt: 2,
+        status: 'completed', conclusion: 'failure',
+      }),
+    };
+    await expect(importWorkflowRun({
+      runUrl: 'https://github.com/acme/widgets/actions/runs/42',
+      client,
+      expectedRepositoryId: '1',
+      expectedHeadSha: 'a'.repeat(40),
+      expectedRunAttempt: 1,
+    })).rejects.toMatchObject({ code: 'workflow_attempt_changed' });
+  });
+
   it('imports a run: metadata, log and a validated source archive', async () => {
     const { importWorkflowRun } = await import('../src/github/import.js');
     const { Readable } = await import('node:stream');
@@ -628,7 +815,12 @@ describe('the GitHub import', () => {
 
     const client = {
       async getWorkflowRun(coords) {
-        expect(coords).toEqual({ owner: 'acme', repo: 'widgets', workflowRunId: '42' });
+        expect(coords).toEqual({
+          owner: 'acme',
+          repo: 'widgets',
+          workflowRunId: '42',
+          instanceId: 'github.com',
+        });
         return {
           id: '42',
           name: 'CI',

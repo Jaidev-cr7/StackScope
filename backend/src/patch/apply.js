@@ -16,6 +16,8 @@
 //
 // The module takes its file access as arguments, so the same code runs against
 // a real filesystem and against a fake one in the tests.
+import path from 'node:path';
+import { lstat } from 'node:fs/promises';
 import { parsePatch, applyPatch } from 'diff';
 
 import { PathViolationError, resolveInside } from '../security/paths.js';
@@ -119,7 +121,7 @@ export function parseDiff(diffText) {
  * @param {(absolutePath: string) => Promise<void>} [options.removeFile]
  * @returns {Promise<{applied: boolean, reason: string|null, files: string[], changed: string[]}>}
  */
-export async function applyUnifiedDiff(diffText, { checkoutRoot, readFile, writeFile, removeFile }) {
+export async function applyUnifiedDiff(diffText, { checkoutRoot, readFile, writeFile, removeFile, dryRun = false }) {
   if (typeof diffText !== 'string' || diffText.trim() === '') {
     return { applied: false, reason: 'invalid_diff', files: [], changed: [] };
   }
@@ -136,6 +138,7 @@ export async function applyUnifiedDiff(diffText, { checkoutRoot, readFile, write
 
   // Plan first: resolve every path before touching anything.
   const targets = [];
+  const seen = new Set();
   for (const patch of patches) {
     // A deletion names the file in the `---` line and writes `/dev/null` in
     // the `+++` line; a creation is the other way round. The path is
@@ -146,13 +149,34 @@ export async function applyUnifiedDiff(diffText, { checkoutRoot, readFile, write
     const isDeletion = newName === '/dev/null';
     const isCreation = oldName === '/dev/null';
 
+    if (!isDeletion && !isCreation && oldName !== newName) {
+      return { applied: false, reason: 'unsupported_rename', files: [], changed: [] };
+    }
     const relative = isDeletion ? oldName : newName ?? oldName;
-    if (!relative || relative === '/dev/null') {
+    if (!relative || relative === '/dev/null' || relative.split('/').includes('.stackscope-deps')) {
       return { applied: false, reason: 'invalid_diff', files: [], changed: [] };
     }
     let absolute;
     try {
       absolute = resolveInside(checkoutRoot, relative);
+      if (seen.has(absolute)) throw new PathViolationError('A patch target is repeated.');
+      seen.add(absolute);
+
+      const parts = path.relative(checkoutRoot, absolute).split(path.sep);
+      let current = checkoutRoot;
+      for (const [index, part] of parts.entries()) {
+        current = path.join(current, part);
+        let info;
+        try {
+          info = await lstat(current);
+        } catch (error) {
+          if (error.code === 'ENOENT') break;
+          throw error;
+        }
+        if (!(index === parts.length - 1 ? info.isFile() && info.nlink === 1 : info.isDirectory())) {
+          throw new PathViolationError('Patch targets must be regular files under real directories.');
+        }
+      }
     } catch (error) {
       if (error instanceof PathViolationError) {
         return { applied: false, reason: `unsafe_path: ${error.message}`, files: [], changed: [] };
@@ -163,11 +187,15 @@ export async function applyUnifiedDiff(diffText, { checkoutRoot, readFile, write
   }
 
   const originals = new Map();
+  const changes = [];
   const changed = [];
 
-  try {
+  {
     for (const target of targets) {
       const existing = await readFile(target.absolute);
+      if (target.isCreation !== (existing === null)) {
+        return { applied: false, reason: `patch_target_mismatch: ${target.relative}`, files: [], changed: [] };
+      }
       const source = existing ?? '';
       // `null` in the restore map means "this file did not exist", which is a
       // different thing from "this file was empty". A creation restores by
@@ -178,7 +206,6 @@ export async function applyUnifiedDiff(diffText, { checkoutRoot, readFile, write
       const result = applyPatch(source, target.patch);
       if (result === false) {
         // Not applied: restore what was written so far and report the refusal.
-        await restore(originals, writeFile, removeFile);
         return {
           applied: false,
           reason: `patch_did_not_apply: ${target.relative}`,
@@ -187,19 +214,22 @@ export async function applyUnifiedDiff(diffText, { checkoutRoot, readFile, write
         };
       }
 
-      if (target.isDeletion) {
-        // The diff says the file is gone, so the file goes. Writing an empty
-        // file instead would leave a zero-byte file that the project would
-        // then have to cope with.
-        await remove(target.absolute, removeFile);
-      } else {
-        await writeFile(target.absolute, result);
-      }
-      changed.push(target.relative);
+      changes.push({ target, result });
     }
-  } catch (error) {
-    await restore(originals, writeFile, removeFile);
-    throw error;
+    if (!dryRun) {
+      const rollback = new Map();
+      try {
+        for (const { target, result } of changes) {
+          rollback.set(target.absolute, originals.get(target.absolute));
+          if (target.isDeletion) await remove(target.absolute, removeFile);
+          else await writeFile(target.absolute, result);
+        }
+      } catch (error) {
+        await restore(rollback, writeFile, removeFile);
+        throw error;
+      }
+    }
+    changed.push(...changes.map(({ target }) => target.relative));
   }
 
   return {

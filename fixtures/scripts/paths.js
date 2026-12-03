@@ -6,6 +6,9 @@ import { fileURLToPath } from 'node:url';
 export const fixturesDir = path.resolve(fileURLToPath(new URL('..', import.meta.url)));
 export const reposDir = path.join(fixturesDir, 'repos');
 
+/** The shipped model recordings, one per fixture. */
+export const recordingsDir = path.join(fixturesDir, 'recordings');
+
 export function repoPath(id) {
   return path.join(reposDir, id);
 }

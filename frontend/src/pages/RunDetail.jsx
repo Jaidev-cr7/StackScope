@@ -10,7 +10,7 @@
 //     output and it is untrusted input.
 import { useCallback } from 'react';
 import { Link, useParams } from 'react-router-dom';
-import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 
 import { api } from '../api/client.js';
 import StatusBadge from '../components/StatusBadge.jsx';
@@ -70,6 +70,65 @@ function Evidence({ diagnosis }) {
   );
 }
 
+function VerificationControls({ run, patch, refresh }) {
+  const base = `/runs/${encodeURIComponent(run.id)}`;
+  const update = useMutation({
+    mutationFn: ({ action, body }) => api.post(`${base}/${action}`, body),
+    onSuccess: refresh,
+  });
+  const pending = update.isPending || !['COMPLETED', 'FAILED'].includes(run.state);
+  const testChange = patch?.evidence?.reasonCode === 'PATCH_MODIFIES_TESTS' ||
+    patch?.evidence?.testsModified || run.testsModifiedAcknowledged;
+
+  return (
+    <>
+      <label>
+        <input
+          type="checkbox"
+          checked={Boolean(run.executionConsent)}
+          disabled={pending}
+          onChange={(event) => update.mutate({ action: 'execution-consent', body: { allow: event.target.checked } })}
+        />
+        {' '}Allow this run to execute repository code in the sandbox
+      </label>
+      {testChange && (
+        <label>
+          <input
+            type="checkbox"
+            checked={Boolean(run.testsModifiedAcknowledged)}
+            disabled={pending}
+            onChange={(event) => update.mutate({
+              action: 'acknowledgements', body: { testsModified: event.target.checked },
+            })}
+          />
+          {' '}Acknowledge that this patch changes tests
+        </label>
+      )}
+      <button
+        type="button"
+        className="btn btn--ghost"
+        disabled={pending}
+        onClick={() => update.mutate({ action: 'revalidate' })}
+      >
+        Verify patch again
+      </button>
+      {update.isError && <p className="field__error" role="alert">{errorMessage(update.error, 'Could not update verification.')}</p>}
+    </>
+  );
+}
+
+function TestResult({ title, result }) {
+  if (!result) return null;
+  return (
+    <details>
+      <summary>{title} · {result.timedOut ? 'timed out' : result.exitCode == null ? 'no exit code' : `exit ${result.exitCode}`}</summary>
+      <p className="mono">{result.command} · {result.durationMs} ms</p>
+      {result.infrastructureError && <p className="field__error">{result.infrastructureError}</p>}
+      <LogExcerpt text={[result.stdout, result.stderr].filter(Boolean).join('\n')} emptyMessage="No process output." />
+    </details>
+  );
+}
+
 export default function RunDetail() {
   const { runId } = useParams();
   const queryClient = useQueryClient();
@@ -82,7 +141,7 @@ export default function RunDetail() {
 
   // The stream tells us *that* something changed; the refetch decides what.
   const refresh = useCallback(() => {
-    queryClient.invalidateQueries({ queryKey: ['run', runId] });
+    return queryClient.invalidateQueries({ queryKey: ['run', runId] });
   }, [queryClient, runId]);
   useRunStream(runId, refresh);
 
@@ -115,6 +174,12 @@ export default function RunDetail() {
   const source = displaySource(run);
   const diagnosis = run.diagnosis ?? null;
   const patch = run.patches?.[0] ?? null;
+  const verificationPending = ['PENDING', 'RUNNING'].includes(run.validation);
+  const acknowledgedTestChange = run.testsModifiedAcknowledged &&
+    patch?.evidence?.reasonCode === 'PATCH_MODIFIES_TESTS' && !run.verificationStatus;
+  const result = verificationPending || acknowledgedTestChange || (run.state === 'FAILED' && !run.verificationStatus)
+    ? null
+    : patch;
   const steps = run.steps ?? [];
   const logStep = steps.find((step) => step.kind === 'log');
   const timeline = steps.filter((step) => step.kind !== 'log');
@@ -203,11 +268,21 @@ export default function RunDetail() {
               <h2 className="card__title">Verification</h2>
             </div>
             <div className="card__body stack">
-              <VerificationBadge
-                status={patch?.status ?? run.verificationStatus}
-                reason={patch?.reason ?? run.verificationReason}
-                showHint
-              />
+              {verificationPending ? (
+                <p role="status">Verification {run.validation === 'RUNNING' ? 'is running' : 'is queued'}.</p>
+              ) : acknowledgedTestChange && run.state !== 'FAILED' ? (
+                <p role="status">Test changes acknowledged. You can verify this patch again.</p>
+              ) : (
+                <VerificationBadge
+                  status={result?.status ?? run.verificationStatus}
+                  reason={run.validationReason ?? result?.reason ?? run.verificationReason ?? run.errorMessage}
+                  showHint
+                />
+              )}
+              {result?.evidence?.runtime && <p className="card__hint">Sandbox runtime {result.evidence.runtime}</p>}
+              <TestResult title="Baseline" result={result?.baseline} />
+              <TestResult title="Patched" result={result?.patched} />
+              {patch?.diff && <VerificationControls run={run} patch={patch} refresh={refresh} />}
             </div>
           </section>
 

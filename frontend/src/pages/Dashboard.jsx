@@ -12,16 +12,19 @@ import StatusBadge from '../components/StatusBadge.jsx';
 import EmptyState from '../components/EmptyState.jsx';
 import Spinner from '../components/Spinner.jsx';
 import { parseRunUrl } from '../constants.js';
+import RepositoryResolver from '../components/RepositoryResolver.jsx';
+import RepositoryList from '../components/RepositoryList.jsx';
 import { displaySource, errorMessage, formatRelative } from '../utils/format.js';
 
 const SOURCES = [
+  { id: 'repository', label: 'A GitHub repository' },
+  { id: 'github', label: 'A workflow run URL' },
   { id: 'fixture', label: 'A fixture' },
-  { id: 'github', label: 'A GitHub Actions run' },
 ];
 
-function NewInvestigation({ fixtures, onCreated }) {
+function NewInvestigation({ fixtures, fixturesLoading, fixturesError, onCreated, repository, githubOrigins }) {
   const queryClient = useQueryClient();
-  const [source, setSource] = useState('fixture');
+  const [source, setSource] = useState('repository');
   const [fixtureId, setFixtureId] = useState('');
   const [runUrl, setRunUrl] = useState('');
   const [allowExecution, setAllowExecution] = useState(false);
@@ -31,7 +34,7 @@ function NewInvestigation({ fixtures, onCreated }) {
   // validates it - a client-side check is a convenience, never a control.
   const urlProblem = runUrl && !parseRunUrl(runUrl) ? 'That is not a GitHub Actions run URL.' : null;
   const canSubmit =
-    source === 'fixture' ? Boolean(fixtureId) : Boolean(runUrl) && !urlProblem;
+    source === 'fixture' ? Boolean(fixtureId) : source === 'repository' ? true : Boolean(runUrl) && !urlProblem;
 
   const createRun = useMutation({
     mutationFn: (payload) => api.post('/runs', { ...payload, allowExecution }),
@@ -47,22 +50,58 @@ function NewInvestigation({ fixtures, onCreated }) {
     createRun.mutate(source === 'fixture' ? { fixtureId } : { runUrl: runUrl.trim() });
   };
 
+  const tabs = (
+    <div className="tabs" role="tablist" aria-label="Source">
+      {SOURCES.map((option) => (
+        <button
+          key={option.id}
+          type="button"
+          role="tab"
+          className="tab"
+          aria-selected={source === option.id}
+          onClick={() => setSource(option.id)}
+        >
+          {option.label}
+        </button>
+      ))}
+    </div>
+  );
+
+  const executionConsent = (
+    <label className="checkbox" htmlFor="new-run-execution">
+      <input
+        id="new-run-execution"
+        type="checkbox"
+        checked={allowExecution}
+        onChange={(event) => setAllowExecution(event.target.checked)}
+      />
+      <span>
+        Run this project&apos;s test command to verify a patch. Without it the run can
+        analyse the failure but cannot prove a fix.
+      </span>
+    </label>
+  );
+
+  if (source === 'repository') {
+    // Repository Mode has its own component: it resolves the link and then
+    // offers the failures it found, which is a different shape of form from
+    // "pick one thing and submit".
+    return (
+      <div className="stack">
+        {tabs}
+        <RepositoryResolver
+          key={repository?.id ?? 'new'}
+          onCreated={onCreated}
+          repository={repository}
+          githubOrigins={githubOrigins}
+        />
+      </div>
+    );
+  }
+
   return (
     <form className="stack" onSubmit={submit}>
-      <div className="tabs" role="tablist" aria-label="Source">
-        {SOURCES.map((option) => (
-          <button
-            key={option.id}
-            type="button"
-            role="tab"
-            className="tab"
-            aria-selected={source === option.id}
-            onClick={() => setSource(option.id)}
-          >
-            {option.label}
-          </button>
-        ))}
-      </div>
+      {tabs}
 
       <div className="row">
         {source === 'fixture' ? (
@@ -75,8 +114,11 @@ function NewInvestigation({ fixtures, onCreated }) {
               className="select"
               value={fixtureId}
               onChange={(event) => setFixtureId(event.target.value)}
+              disabled={fixturesLoading}
             >
-              <option value="">Choose a failing project…</option>
+              <option value="">
+                {fixturesLoading ? 'Loading…' : 'Choose a failing project…'}
+              </option>
               {fixtures.map((fixture) => (
                 <option key={fixture.id} value={fixture.id}>
                   {fixture.title}
@@ -110,18 +152,13 @@ function NewInvestigation({ fixtures, onCreated }) {
         </button>
       </div>
 
-      <label className="checkbox" htmlFor="new-run-execution">
-        <input
-          id="new-run-execution"
-          type="checkbox"
-          checked={allowExecution}
-          onChange={(event) => setAllowExecution(event.target.checked)}
-        />
-        <span>
-          Run this project&apos;s test command to verify a patch. Without it the run can
-          analyse the failure but cannot prove a fix.
-        </span>
-      </label>
+      {executionConsent}
+
+      {source === 'fixture' && fixturesError ? (
+        <p className="field__error" role="alert">
+          {errorMessage(fixturesError, 'Could not load the fixtures.')}
+        </p>
+      ) : null}
 
       {createRun.isError ? (
         <p className="field__error" role="alert">
@@ -134,6 +171,9 @@ function NewInvestigation({ fixtures, onCreated }) {
 
 export default function Dashboard() {
   const [notice, setNotice] = useState(null);
+  const [openedRepository, setOpenedRepository] = useState(null);
+  const [openCount, setOpenCount] = useState(0);
+  const system = useQuery({ queryKey: ['system'], queryFn: () => api.get('/system') });
 
   const runsQuery = useQuery({
     queryKey: ['runs'],
@@ -170,18 +210,27 @@ export default function Dashboard() {
           <h2 className="card__title">Start a new investigation</h2>
         </div>
         <div className="card__body">
-          {fixturesQuery.isLoading ? (
-            <Spinner label="Loading fixtures" />
-          ) : fixturesQuery.isError ? (
-            <p className="field__error" role="alert">
-              {errorMessage(fixturesQuery.error, 'Could not load the fixtures.')}
-            </p>
-          ) : (
-            <NewInvestigation
-              fixtures={fixturesQuery.data?.fixtures ?? []}
-              onCreated={(run) => setNotice(`Started investigation ${run?.id ?? ''}.`)}
-            />
-          )}
+          <NewInvestigation
+            key={openCount}
+            fixtures={fixturesQuery.data?.fixtures ?? []}
+            fixturesLoading={fixturesQuery.isLoading}
+            fixturesError={fixturesQuery.error}
+            repository={openedRepository}
+            githubOrigins={system.data?.github?.webUrls}
+            onCreated={(run) => setNotice(`Started investigation ${run?.id ?? ''}.`)}
+          />
+        </div>
+      </section>
+
+      <section className="card">
+        <div className="card__header">
+          <h2 className="card__title">Your repositories</h2>
+        </div>
+        <div className="card__body card__body--flush">
+          <RepositoryList onReopen={(repository) => {
+            setOpenedRepository(repository);
+            setOpenCount((count) => count + 1);
+          }} />
         </div>
       </section>
 

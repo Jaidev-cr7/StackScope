@@ -80,3 +80,130 @@ export function parseRunUrl(value) {
   if (!match) return null;
   return { owner: match[1], repo: match[2], workflowRunId: match[3] };
 }
+
+/**
+ * The GitHub link shapes the backend accepts in Repository Mode.
+ *
+ * This is a *convenience* check, so the user finds out that a link is
+ * malformed before a request is sent. The server validates every link
+ * again, and it is the server's answer that decides what happens.
+ */
+const PUBLIC_REPOSITORY_ORIGINS = ['https://github.com', 'https://www.github.com'];
+
+/**
+ * @typedef {object} RepositoryLink
+ * @property {string} kind  what the link points at
+ * @property {string} owner
+ * @property {string} repo
+ */
+
+/**
+ * Describe a GitHub link, or return null when it is not one.
+ *
+ * @param {string} value
+ * @returns {RepositoryLink|null}
+ */
+export function parseRepositoryUrl(value, configuredUrls = []) {
+  const raw = String(value ?? '').trim();
+  if (!raw) return null;
+
+  const withScheme = /^[a-z][a-z0-9+.-]*:\/\//i.test(raw)
+    ? raw
+    : `https://${raw.replace(/^\/\//, '')}`;
+
+  let url;
+  try {
+    url = new URL(withScheme);
+  } catch {
+    return null;
+  }
+  if (url.protocol !== 'https:' || url.username || url.password) return null;
+
+  const isRaw = url.origin === 'https://raw.githubusercontent.com';
+  const matchingBase = [...PUBLIC_REPOSITORY_ORIGINS, ...configuredUrls]
+    .find((base) => url.href.startsWith(`${base}/`));
+  if (!isRaw && !matchingBase) return null;
+  const pathname = matchingBase ? url.href.slice(matchingBase.length).split(/[?#]/, 1)[0] : url.pathname;
+  const segments = pathname.split('/').filter(Boolean).map(decodeSegment);
+  if (segments.some((segment) => !segment)) return null;
+  if (segments.length < 2) return null;
+
+  const [owner, repo, ...rest] = segments;
+  if (!owner || !repo) return null;
+
+  if (isRaw) {
+    return rest.length >= 2 ? { kind: 'raw', owner, repo, rest } : null;
+  }
+
+  const [head, ...tail] = rest;
+  switch (head) {
+    case undefined:
+      return { kind: 'repository', owner, repo, rest: [] };
+    case 'actions':
+      if (tail[0] === 'runs' && /^\d+$/.test(tail[1] ?? '')) {
+        if (tail[2] === 'job' && /^\d+$/.test(tail[3] ?? '')) {
+          return { kind: 'job', owner, repo, rest: tail.slice(1) };
+        }
+        return { kind: 'run', owner, repo, rest: tail.slice(1) };
+      }
+      if (tail[0] === 'workflows' && tail[1]) {
+        return { kind: 'workflow', owner, repo, rest: tail.slice(1) };
+      }
+      return { kind: 'actions', owner, repo, rest: tail };
+    case 'pull':
+    case 'pulls':
+      return /^\d+$/.test(tail[0] ?? '') ? { kind: 'pull_request', owner, repo, rest: tail } : null;
+    case 'commit':
+    case 'commits':
+      return /^[0-9a-f]{7,40}$/i.test(tail[0] ?? '') ? { kind: 'commit', owner, repo, rest: tail } : null;
+    case 'tree':
+      return tail.length ? { kind: tail.length === 1 ? 'branch' : 'directory', owner, repo, rest: tail } : null;
+    case 'blob':
+      return tail.length >= 2 ? { kind: 'file', owner, repo, rest: tail } : null;
+    default:
+      return null;
+  }
+}
+
+function decodeSegment(segment) {
+  try {
+    const decoded = decodeURIComponent(segment);
+    return decoded.includes('/') ? '' : decoded;
+  } catch {
+    return '';
+  }
+}
+
+/** The kinds of GitHub link the UI can talk about. */
+export const REPOSITORY_LINK_KINDS = Object.freeze([
+  'repository',
+  'actions',
+  'run',
+  'job',
+  'workflow',
+  'pull_request',
+  'commit',
+  'branch',
+  'file',
+  'directory',
+  'raw',
+]);
+
+/** How a candidate run is classified. The backend decides; this only labels. */
+export const RUN_CLASSIFICATIONS = Object.freeze([
+  'failed',
+  'in_progress',
+  'successful',
+  'cancelled',
+  'skipped',
+  'unknown',
+]);
+
+export const CLASSIFICATION_META = Object.freeze({
+  failed: { label: 'Failed', tone: 'danger' },
+  in_progress: { label: 'In progress', tone: 'info' },
+  successful: { label: 'Successful', tone: 'success' },
+  cancelled: { label: 'Cancelled', tone: 'neutral' },
+  skipped: { label: 'Skipped', tone: 'neutral' },
+  unknown: { label: 'Unknown', tone: 'warning' },
+});

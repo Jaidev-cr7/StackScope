@@ -163,6 +163,8 @@ describe('the dashboard', () => {
     renderApp({ route: '/' });
 
     await screen.findByRole('heading', { name: 'Investigations' });
+    // Repository Mode is the default tab; the fixtures are one tab along.
+    await userEvent.click(screen.getByRole('tab', { name: 'A fixture' }));
     await userEvent.selectOptions(
       await screen.findByLabelText('Fixture to investigate'),
       '01-logic-bug',
@@ -196,6 +198,8 @@ describe('the dashboard', () => {
     renderApp({ route: '/' });
 
     await screen.findByRole('heading', { name: 'Investigations' });
+    // Repository Mode is the default tab; the fixtures are one tab along.
+    await userEvent.click(screen.getByRole('tab', { name: 'A fixture' }));
     await userEvent.selectOptions(
       await screen.findByLabelText('Fixture to investigate'),
       '01-logic-bug',
@@ -225,8 +229,7 @@ describe('the dashboard', () => {
 
     await screen.findByRole('heading', { name: 'Investigations' });
     // The form appears once the fixtures have loaded.
-    await screen.findByLabelText('Fixture to investigate');
-    await userEvent.click(screen.getByRole('tab', { name: 'A GitHub Actions run' }));
+    await userEvent.click(screen.getByRole('tab', { name: 'A workflow run URL' }));
 
     const input = await screen.findByLabelText('GitHub Actions run URL');
     await userEvent.type(input, 'https://github.com/acme/widgets/actions/runs/42');
@@ -247,8 +250,7 @@ describe('the dashboard', () => {
     renderApp({ route: '/' });
 
     await screen.findByRole('heading', { name: 'Investigations' });
-    await screen.findByLabelText('Fixture to investigate');
-    await userEvent.click(screen.getByRole('tab', { name: 'A GitHub Actions run' }));
+    await userEvent.click(screen.getByRole('tab', { name: 'A workflow run URL' }));
 
     await userEvent.type(
       await screen.findByLabelText('GitHub Actions run URL'),
@@ -276,5 +278,55 @@ describe('the dashboard', () => {
       expect(calls.some((call) => call.url === '/api/auth/logout')).toBe(true);
     });
     expect(await screen.findByRole('heading', { name: 'Sign in' })).toBeInTheDocument();
+  });
+});
+
+describe('run verification controls', () => {
+  it('acknowledges a test change separately from execution consent and revalidation', async () => {
+    const run = {
+      id: 'run-test-changed',
+      sourceType: 'github',
+      sourceRef: 'acme/widgets',
+      state: 'COMPLETED',
+      patches: [{ diff: 'sample patch', status: 'UNVERIFIED', evidence: { reasonCode: 'PATCH_MODIFIES_TESTS' } }],
+    };
+    const base = '/api/runs/run-test-changed';
+    const { calls } = stubBackend({
+      '/api/auth/session': () => ({ user: { id: 'u1', email: 'alice@example.com' } }),
+      [base]: () => ({ run }),
+      [`${base}/acknowledgements`]: () => {
+        run.testsModifiedAcknowledged = true;
+        return { run };
+      },
+      [`${base}/execution-consent`]: () => {
+        run.executionConsent = true;
+        return { run };
+      },
+      [`${base}/revalidate`]: () => {
+        run.state = 'QUEUED';
+        run.validation = 'PENDING';
+        return { run };
+      },
+    });
+
+    renderApp({ route: '/runs/run-test-changed' });
+
+    const acknowledge = await screen.findByRole('checkbox', { name: /Acknowledge that this patch changes tests/ });
+    const consent = screen.getByRole('checkbox', { name: /Allow this run/ });
+    await userEvent.click(acknowledge);
+    await waitFor(() => expect(acknowledge).toBeChecked());
+    expect(consent).not.toBeChecked();
+    await userEvent.click(consent);
+    await waitFor(() => expect(consent).toBeChecked());
+    await userEvent.click(screen.getByRole('button', { name: 'Verify patch again' }));
+
+    expect(await screen.findByText('Verification is queued.')).toBeInTheDocument();
+    expect(calls.filter(({ init }) => init.method === 'POST').map(({ url, init }) => ({
+      url, body: init.body && JSON.parse(init.body),
+    }))).toEqual([
+      { url: `${base}/acknowledgements`, body: { testsModified: true } },
+      { url: `${base}/execution-consent`, body: { allow: true } },
+      { url: `${base}/revalidate`, body: undefined },
+    ]);
   });
 });

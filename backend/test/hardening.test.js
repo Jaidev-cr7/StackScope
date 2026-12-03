@@ -5,10 +5,13 @@
 // timing oracle does not fail, a fallback to unsandboxed execution does not
 // fail, and a secret in a log does not fail either. They are only visible if
 // something asserts them.
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
+import request from 'supertest';
 import bcrypt from 'bcryptjs';
 
-import { DUMMY_HASH, COST, verifyPassword } from '../src/auth/passwords.js';
+import { DUMMY_HASH, COST, hashPassword } from '../src/auth/passwords.js';
+import { createUser } from '../src/db/repos/users.js';
+import { testDb } from './setup.js';
 import { redactSecrets, registerSecret, clearRegisteredSecrets } from '../src/security/redact.js';
 import { runWithIsolationPolicy, resetDockerAvailability } from '../src/runner/isolate.js';
 import { config } from '../src/config.js';
@@ -23,23 +26,29 @@ describe('the dummy password hash', () => {
     expect(bcrypt.getRounds(DUMMY_HASH)).toBe(COST);
   });
 
-  it('spends the same work as a real comparison', async () => {
-    // The malformed placeholder that used to be here is rejected by bcrypt on
-    // its length and charset check and returns immediately. The dummy has to
-    // be slower than that, or the miss path of a login is measurably faster
-    // than the hit path - which is an account-enumeration oracle.
-    const malformed = '$2a$10$invalidinvalidinvalidinvalidinvalidinvalidinvalidinvalidinva';
+  it('runs a bcrypt comparison at the same cost for unknown and known accounts', async () => {
+    const { createApp } = await import('../src/app.js');
+    const db = testDb();
+    const app = createApp({ db });
+    const existingEmail = 'existing@example.test';
+    const unknownEmail = 'unknown@example.test';
+    const realHash = await hashPassword('known test password');
+    createUser(db, { email: existingEmail, passwordHash: realHash });
 
-    const malformedStart = Date.now();
-    await verifyPassword('not the password', malformed);
-    const malformedMs = Date.now() - malformedStart;
-
-    const started = Date.now();
-    const ok = await verifyPassword('not the password', DUMMY_HASH);
-    const elapsed = Date.now() - started;
-
-    expect(ok).toBe(false);
-    expect(elapsed).toBeGreaterThan(malformedMs);
+    const compare = vi.spyOn(bcrypt, 'compare');
+    try {
+      const password = 'incorrect password';
+      const results = await Promise.all([existingEmail, unknownEmail].map((email) =>
+        request(app).post('/api/auth/login').send({ email, password })));
+      expect(results.map((result) => result.status)).toEqual([401, 401]);
+      expect(results[0].body).toEqual(results[1].body);
+      expect(compare).toHaveBeenCalledTimes(2);
+      expect(compare).toHaveBeenCalledWith(password, realHash);
+      expect(compare).toHaveBeenCalledWith(password, DUMMY_HASH);
+      expect(compare.mock.calls.map(([, hash]) => bcrypt.getRounds(hash))).toEqual([COST, COST]);
+    } finally {
+      compare.mockRestore();
+    }
   });
 });
 

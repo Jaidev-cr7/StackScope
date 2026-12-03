@@ -36,8 +36,15 @@ const BASELINE = {
   LLM_MODE: 'replay',
   LLM_CACHE_DIR: '',
   GITHUB_TOKEN: '',
+  GITHUB_WEBHOOK_SECRET: '',
+  GITHUB_INSTANCE_WEBHOOK_SECRETS: '',
+  GITHUB_INSTANCE_TOKENS: '',
   GITHUB_MODE: 'replay',
   GITHUB_API_URL: 'https://api.github.com',
+  GITHUB_WEB_URL: 'https://github.com',
+  GITHUB_API_VERSION: '',
+  GITHUB_DOWNLOAD_ORIGINS: '',
+  GITHUB_ENTERPRISE_INSTANCES: '',
   ALLOW_REPO_EXECUTION: 'false',
   EXECUTION_TIMEOUT_MS: '300000',
   EXECUTION_SETUP_TIMEOUT_MS: '600000',
@@ -116,7 +123,7 @@ describe('the defaults', () => {
     expect(config.llm.reasoningLevel).toBe('low');
     expect(config.github.mode).toBe('replay');
     expect(config.execution.allowed).toBe(false);
-    expect(config.execution.requireIsolation).toBe(false);
+    expect(config.execution.requireIsolation).toBe(true);
     // No proxy is trusted by default, so X-Forwarded-For is ignored and the
     // client address is the socket address.
     expect(config.trustProxy).toBe(0);
@@ -155,6 +162,37 @@ describe('the defaults', () => {
 });
 
 describe('the validation of a single value', () => {
+  it('rejects an unknown instance webhook key without echoing the key value', () => {
+    const result = loadConfig({ GITHUB_INSTANCE_WEBHOOK_SECRETS: '{"missing":"webhook-canary-12345"}' });
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toMatch(/GITHUB_INSTANCE_WEBHOOK_SECRETS/);
+    expect(result.stderr).not.toContain('webhook-canary-12345');
+  });
+
+  it('rejects webhook secrets shared between installations', () => {
+    const result = loadConfig({
+      GITHUB_ENTERPRISE_INSTANCES: '[{"name":"acme","webUrl":"https://git.acme.test","apiUrl":"https://git.acme.test/api/v3"}]',
+      GITHUB_WEBHOOK_SECRET: 'duplicate-canary-secret',
+      GITHUB_INSTANCE_WEBHOOK_SECRETS: '{"acme":"duplicate-canary-secret"}',
+    });
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toMatch(/distinct GitHub webhook secret/);
+    expect(result.stderr).not.toContain('duplicate-canary-secret');
+  });
+
+  it('enables a production Enterprise-only GitHub credential', () => {
+    const result = loadOk({
+      NODE_ENV: 'production',
+      FRONTEND_ORIGIN: 'https://app.acme.test',
+      JWT_SECRET: 'a-production-test-secret-of-sufficient-length',
+      GITHUB_MODE: 'live',
+      GITHUB_ENTERPRISE_INSTANCES: '[{"name":"acme","webUrl":"https://git.acme.test","apiUrl":"https://git.acme.test/api/v3"}]',
+      GITHUB_INSTANCE_TOKENS: '{"acme":"enterprise-canary-token"}',
+    });
+    expect(result.githubAvailability).toMatchObject({ configured: true, live: true });
+    expect(JSON.stringify(result)).not.toContain('enterprise-canary-token');
+  });
+
   it('rejects an unknown log level', () => {
     const result = loadConfig({ NODE_ENV: 'development', LOG_LEVEL: 'verbose' });
     expect(result.status).not.toBe(0);

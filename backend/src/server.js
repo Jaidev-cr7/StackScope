@@ -20,7 +20,7 @@ import { logger } from './logger.js';
 import { getDb, closeDb } from './db/index.js';
 import { createApp } from './app.js';
 import { startWorker } from './worker.js';
-import { isDockerAvailable } from './runner/isolate.js';
+import { selectRuntime } from './runner/isolate.js';
 import * as jobs from './db/repos/jobs.js';
 
 /**
@@ -33,24 +33,13 @@ import * as jobs from './db/repos/jobs.js';
 export async function assertRuntimeIsCapable() {
   if (!config.execution.allowed) return;
 
-  if (!config.execution.requireIsolation) {
-    logger.warn(
-      'ALLOW_REPO_EXECUTION is on and this is not a production environment, so ' +
-        'the local sandbox will be used when no container runtime is available',
-    );
-    return;
+  try {
+    const { runtime } = await selectRuntime();
+    logger.info({ runtime }, 'execution is enabled and a container runtime is available');
+  } catch (error) {
+    if (config.env === 'production') throw error;
+    logger.warn('Repository execution requires the configured sandbox runtime.');
   }
-
-  if (!(await isDockerAvailable())) {
-    throw new Error(
-      'ALLOW_REPO_EXECUTION is on, so patches will be verified by running the ' +
-        "checkout's own test command - but no container runtime is available, " +
-        'and the local fallback does not contain a process, only a directory. ' +
-        'Install Docker, or turn ALLOW_REPO_EXECUTION off.',
-    );
-  }
-
-  logger.info('execution is enabled and a container runtime is available');
 }
 
 export async function startServer({ port = config.port, db = getDb() } = {}) {
@@ -81,19 +70,25 @@ export async function startServer({ port = config.port, db = getDb() } = {}) {
   const worker = startWorker({ db });
   worker.start();
 
-  const server = app.listen(port, () => {
+  const server = app.listen(port, process.env.HOST, () => {
     logger.info({ port }, 'ci-investigator backend listening');
   });
 
-  const shutdown = (signal) => {
+  let stopping = false;
+  const shutdown = async (signal) => {
+    if (stopping) return;
+    stopping = true;
     logger.info({ signal }, 'shutting down');
-    worker.stop();
-    server.close(() => {
+    server.close();
+    server.closeAllConnections();
+    const deadline = setTimeout(() => process.exit(1), 30_000);
+    try {
+      await worker.stop();
       closeDb();
-      process.exit(0);
-    });
-    // Do not wait forever for a connection that refuses to close.
-    setTimeout(() => process.exit(1), 10_000).unref();
+    } finally {
+      clearTimeout(deadline);
+    }
+    process.exit(0);
   };
 
   process.on('SIGINT', () => shutdown('SIGINT'));

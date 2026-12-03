@@ -29,6 +29,12 @@ const steps = [
     needs: 'fixtures/scripts/check.js',
   },
   {
+    name: 'fixture logs captured',
+    command: process.execPath,
+    args: ['fixtures/scripts/capture.js'],
+    needs: 'fixtures/scripts/capture.js',
+  },
+  {
     name: 'backend tests',
     command: 'npm',
     args: ['--prefix', 'backend', 'test'],

@@ -21,15 +21,19 @@
 // on for the installation, and the run itself has to carry the user's
 // consent. Without both, the engine stops at "applies cleanly" and says why.
 import path from 'node:path';
-import { readFile } from 'node:fs/promises';
+import { cp, mkdtemp, readFile, rm } from 'node:fs/promises';
 
 import { config } from '../config.js';
+import { fingerprintRepository } from '../agent/fingerprint.js';
+import { analyzeFailure } from '../analysis/failure.js';
 import { logger } from '../logger.js';
 import { resolvePlan } from '../runner/registry.js';
-import { runIsolatedOrLocal } from '../runner/isolate.js';
-import { runCommand } from '../runner/execute.js';
-import { applyUnifiedDiff } from './apply.js';
+import { runIsolated, selectRuntime } from '../runner/isolate.js';
+import { provisionDependencies } from '../runner/provision.js';
+import { packageManagerEnv, resolvePackageManager } from '../runner/packageManager.js';
+import { applyUnifiedDiff, parseDiff, stripDiffPrefix } from './apply.js';
 import { reason as reasonFor } from '../domain/patchStatus.js';
+import { redactSecrets } from '../security/redact.js';
 import { createCheckoutReader } from '../sandbox/checkout.js';
 
 /**
@@ -39,15 +43,10 @@ import { createCheckoutReader } from '../sandbox/checkout.js';
  * install` anyway would mean hitting the network for nothing.
  */
 export async function needsInstall(checkoutRoot) {
-  try {
-    const raw = await readFile(path.join(checkoutRoot, 'package.json'), 'utf8');
-    const manifest = JSON.parse(raw);
-    const declared = Object.keys(manifest?.dependencies ?? {}).length +
-      Object.keys(manifest?.devDependencies ?? {}).length;
-    return declared > 0;
-  } catch {
-    return false;
-  }
+  const manifest = await readManifest(checkoutRoot);
+  return Boolean(manifest?.packageManager || manifest?.workspaces) ||
+    ['dependencies', 'devDependencies', 'optionalDependencies', 'peerDependencies']
+      .some((section) => Object.keys(manifest?.[section] ?? {}).length > 0);
 }
 
 /** The argv for a plan: the executable, its own flags, then the arguments. */
@@ -74,10 +73,74 @@ function summarise(result, argv) {
     exitCode: result.exitCode,
     signal: result.signal,
     timedOut: result.timedOut,
+    infrastructureError: result.infrastructureError ?? null,
     durationMs: result.durationMs,
-    stdout: result.stdout.slice(-8_000),
-    stderr: result.stderr.slice(-8_000),
+    stdout: redactSecrets(result.stdout ?? '').slice(-8_000),
+    stderr: redactSecrets(result.stderr ?? '').slice(-8_000),
   };
+}
+
+function testOutput(result) {
+  return `${result.stdout ?? ''}\n${result.stderr ?? ''}`.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '');
+}
+
+function reportsTestResult(output, failed) {
+  const patterns = failed
+    ? [/^\s*(?:ℹ|#) fail [1-9]\d*\s*$/m, /^\s*Tests?\s*:?\s*[1-9]\d* failed\b/m, /^\s*[1-9]\d* failing\b/m]
+    : [/^\s*(?:ℹ|#) pass [1-9]\d*\s*$/m, /^\s*Tests?\s*:?\s*[1-9]\d* passed\b/m, /^\s*[1-9]\d* passing\b/m];
+  return patterns.some((pattern) => pattern.test(output));
+}
+
+function reportedCases(output) {
+  const results = new Map();
+  const suites = [];
+  let ambiguous = false;
+  const total = /^(?:ℹ|#) tests (\d+)\s*$/m.exec(output);
+  const pass = /^(?:ℹ|#) pass (\d+)\s*$/m.exec(output);
+  const fail = /^(?:ℹ|#) fail (\d+)\s*$/m.exec(output);
+  const spec = /^(\s*)([✖✕✗×✔✓√])\s+(.+?)\s+\([\d.]+\s*ms\)\s*$/;
+  const tap = /^(\s*)(ok|not ok) \d+ - (.+)$/;
+
+  for (const line of output.split(/\r?\n/)) {
+    // The Node spec reporter prints failing cases again after its totals.
+    if (/^(?:ℹ|#) tests \d+/.test(line)) break;
+    const heading = /^(\s*)(?:[▶▸] |# Subtest: )(.+)$/.exec(line);
+    if (heading) {
+      const indentation = heading[1].length;
+      while (suites.length && suites.at(-1).indentation >= indentation) suites.pop();
+      if (suites.length) suites.at(-1).children = true;
+      suites.push({ indentation, name: heading[2], children: false });
+      continue;
+    }
+    const match = spec.exec(line) ?? tap.exec(line);
+    if (!match) continue;
+    const [, indent, marker, label] = match;
+    while (suites.length && suites.at(-1).indentation > indent.length) suites.pop();
+    const headingAtThisLevel = suites.at(-1)?.indentation === indent.length ? suites.pop() : null;
+    if (headingAtThisLevel?.name === label && headingAtThisLevel.children) continue;
+    if (/#\s*(?:skip|todo)\b/i.test(line)) continue;
+
+    const name = [...suites.map((suite) => suite.name), label].join(' > ');
+    if (results.has(name)) ambiguous = true;
+    results.set(name, !/^(?:[✖✕✗×]|not ok)$/.test(marker));
+  }
+
+  const failing = [...results.values()].filter((passed) => !passed).length;
+  const passing = results.size - failing;
+  const complete = !ambiguous && total && Number(total[1]) >= results.size &&
+    Number(pass?.[1] ?? 0) === passing && Number(fail?.[1] ?? 0) === failing;
+  return { complete, total: total ? Number(total[1]) : null, results, failing };
+}
+
+function matchesCiCases(expected, observed) {
+  const relativePath = (file) => file?.replace(/^\.\//, '');
+  return (expected ?? []).filter((entry) => entry.name || (entry.file && !entry.external)).every((entry) => (
+    observed.some((candidate) => (
+      (!entry.name || (candidate.name === entry.name)) &&
+      (!entry.file || entry.external ||
+        (!candidate.external && relativePath(candidate.file) === relativePath(entry.file)))
+    ))
+  ));
 }
 
 /** What a verified patch says about itself. */
@@ -99,6 +162,44 @@ export const VERIFIED_REASON =
 const TEST_DIRECTORY_NAMES = new Set(['test', 'tests', '__tests__', 'spec', 'specs', 'e2e']);
 const TEST_FILE_RE = /\.(test|spec)\.[cm]?[jt]sx?$/i;
 
+/**
+ * Does this source look like a test, whatever it is called?
+ *
+ * The path patterns are not enough on their own. A test file called
+ * `check.js`, or a fixture-driven suite under `src/`, is a test file and
+ * the path patterns do not know it. A patch that rewrites such a file
+ * would slip past a path-only check, and "the failing test now passes"
+ * would be a statement about the rewritten test rather than about the fix.
+ *
+ * So the content is looked at as well. The markers are the ones the
+ * supported test frameworks use to declare a test.
+ */
+export function looksLikeTestSource(text) {
+  if (typeof text !== 'string' || text.length === 0) return false;
+  return [
+    /\b(?:describe|context|suite)\s*\(/,
+    /\b(?:it|test|specify)\s*\(/,
+    /\btest\s*[:=]\s*['"`]/,
+    /^\s*def\s+test_/m,
+    /^\s*class\s+Test\w*/m,
+    /@Test\b/,
+    /@ParameterizedTest\b/,
+    /\bfunc\s+Test\w*\s*\(/,
+    /#\[test\]/,
+    /\bfunction\s+test\w*\s*\(/,
+  ].some((pattern) => pattern.test(text));
+}
+
+/**
+ * Is this file a test?
+ *
+ * Both questions are asked: what it is called, and what it contains.
+ */
+export function isTestFile(relativePath, contents = null) {
+  if (isTestPath(relativePath)) return true;
+  return looksLikeTestSource(contents);
+}
+
 export function isTestPath(relativePath) {
   const normalized = String(relativePath ?? '').replace(/\\/g, '/');
   const segments = normalized.split('/').filter(Boolean);
@@ -112,6 +213,46 @@ export function isTestPath(relativePath) {
 }
 
 /**
+ * The repository-relative paths a diff touches.
+ *
+ * Read before the diff is applied, so the *original* contents of those
+ * files can be examined.
+ */
+function readDiffTargets(diffText) {
+  try {
+    const { patches } = parseDiff(diffText);
+    const targets = [];
+    for (const patch of patches) {
+      const newName = stripDiffPrefix(patch.newFileName);
+      const oldName = stripDiffPrefix(patch.oldFileName);
+      const relative = newName === '/dev/null' ? oldName : newName ?? oldName;
+      if (relative && relative !== '/dev/null') targets.push(relative);
+    }
+    return [...new Set(targets)];
+  } catch {
+    return [];
+  }
+}
+
+function isRunnerConfiguration(relative) {
+  const name = path.posix.basename(relative);
+  return relative.startsWith('.github/workflows/') ||
+    /^(?:package(?:-lock)?\.json|npm-shrinkwrap\.json|yarn\.lock|pnpm-lock\.yaml|pnpm-workspace\.yaml|\.npmrc|\.yarnrc(?:\.yml)?|\.pnp\..+)$/i.test(name) ||
+    /^(?:\.?(?:vitest|vite|jest|mocha|cypress|playwright|karma|ava|babel|swc|webpack|tsconfig))(?:[.-]|rc|$)/i.test(name);
+}
+
+/** Read the package manifest, or null when there is not a usable one. */
+async function readManifest(checkoutRoot) {
+  try {
+    const raw = await createCheckoutReader(checkoutRoot).readFile('package.json');
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Verify a proposed diff against a checkout.
  *
  * @param {object} options
@@ -120,6 +261,9 @@ export function isTestPath(relativePath) {
  * @param {boolean} [options.executionAllowed]      the per-run consent flag
  * @param {boolean} [options.globalExecutionAllowed] the installation-wide flag
  * @param {number} [options.timeoutMs]
+ * @param {string} [options.repositoryIdentity]  the repository the patch is for
+ * @param {string} [options.commitSha]            the commit the checkout is at
+ * @param {string} [options.patchIdentity]        a stable id of the proposed patch
  * @returns {Promise<object>} the verification record
  */
 export async function verifyDiff({
@@ -129,7 +273,16 @@ export async function verifyDiff({
   globalExecutionAllowed = config.execution.allowed,
   timeoutMs = config.execution.timeoutMs,
   sandboxRoot = config.sandboxRoot,
+  repositoryIdentity = null,
+  commitSha = null,
+  patchIdentity = null,
+  testsModifiedAcknowledged = false,
+  executeTests = runIsolated,
+  chooseRuntime = selectRuntime,
+  expectedFailure = null,
+  signal,
 }) {
+  signal?.throwIfAborted();
   const reader = createCheckoutReader(checkoutRoot);
   const files = await reader.listFiles();
 
@@ -164,76 +317,204 @@ export async function verifyDiff({
 
   const plan = await resolvePlan({ files, readFile: trackingRead });
 
+  // The package manager is resolved from the same evidence as the plan, so
+  // the install step and the test step cannot disagree about what the
+  // project is.
+  const packageManagerResolution = resolvePackageManager({
+    files,
+    manifest: await readManifest(checkoutRoot),
+    yarnLock: files.includes('yarn.lock') ? await reader.readFile('yarn.lock') : null,
+  });
+
+  let provisioningEvidence = null;
+  let runtime = null;
+
   const finish = (status, code, detail, extra = {}) => ({
     status,
     reasonCode: code,
     // A verified patch says what was observed; every other status carries the
     // reason it could not be verified.
-    reason: extra.reason ?? (code ? reasonFor(code, detail) : null),
+    reason: redactSecrets(extra.reason ?? (code ? reasonFor(code, detail) : '')) || null,
     runner: plan?.displayCommand ?? null,
     baseline: extra.baseline ?? null,
     patched: extra.patched ?? null,
     files: extra.files ?? [],
+    evidence: {
+      adapterId: plan?.adapterId ?? null,
+      runtime,
+      isolationProfile: runtime ? 'container: network none, non-root, read-only root' : null,
+      ecosystem: plan?.ecosystem ?? null,
+      repositoryIdentity,
+      commitSha,
+      patchIdentity,
+      packageManager: packageManagerResolution.family,
+      packageManagerVersion: packageManagerResolution.version,
+      lockfile: packageManagerResolution.lockfile,
+      provisioning: provisioningEvidence,
+      failureSignature: redactSecrets(expectedFailure?.signature) || null,
+      reasonCode: code,
+      authorization: {
+        globalExecutionAllowed,
+        executionAllowed,
+        // The acknowledgement of a test change is recorded separately from
+        // the consent to execute.
+        testsModifiedAcknowledged,
+      },
+      testsModified: extra.testsModified ?? null,
+      touchedTests: extra.touchedTests ?? [],
+    },
   });
 
+  // The contents of the files the diff touches, read *before* it is
+  // applied. They are what the test detection looks at: a file that is a
+  // test because of what it contains has to be recognised before the patch
+  // rewrites it.
+  const diffTargets = readDiffTargets(diffText);
+  const originalContents = new Map();
+  for (const relative of diffTargets) {
+    const text = await reader.readFile(relative);
+    if (text !== null && text !== undefined) originalContents.set(relative, text);
+  }
+
   // --- the diff has to apply at all ---------------------------------------
-  const apply = async () =>
+  const apply = async (dryRun = false) =>
     applyUnifiedDiff(diffText, {
       checkoutRoot,
       readFile: readFileFor,
       writeFile: writeFileFor,
       removeFile: removeFileFor,
+      dryRun,
     });
 
+  const preview = await apply(true);
+  if (!preview.applied) return finish('UNVERIFIED', 'PATCH_DID_NOT_APPLY', preview.reason);
+
   if (!plan.supported) {
-    const applied = await apply();
-    if (!applied.applied) return finish('UNVERIFIED', 'PATCH_DID_NOT_APPLY', applied.reason);
-    return finish('APPLIES_CLEANLY', 'UNSUPPORTED_ECOSYSTEM', plan.reason);
+    const jvmProject = files.some((file) =>
+      /^(pom\.xml|(?:mvnw|gradlew)(?:\.cmd|\.bat)?|(?:build|settings)\.gradle(?:\.kts)?)$/.test(file));
+    return finish('APPLIES_CLEANLY', jvmProject ? 'DEPENDENCY_SETUP_UNSAFE' : 'UNSUPPORTED_ECOSYSTEM',
+      jvmProject ? 'This installation has no supported Maven or Gradle provisioning adapter.' : plan.reason,
+      { files: preview.changed });
   }
 
   if (!globalExecutionAllowed || !executionAllowed) {
-    const applied = await apply();
-    if (!applied.applied) return finish('UNVERIFIED', 'PATCH_DID_NOT_APPLY', applied.reason);
     return finish(
       'APPLIES_CLEANLY',
       'EXECUTION_DISABLED',
-      globalExecutionAllowed
-        ? 'This run has not confirmed permission to execute repository code.'
-        : null,
+      globalExecutionAllowed ? 'This run has not confirmed permission to execute repository code.' : null,
+      { files: preview.changed },
     );
   }
 
-  const argv = planArgv(plan);
+  const requiresProvisioning = packageManagerResolution.corepack ||
+    (plan.requiresInstall && await needsInstall(checkoutRoot));
+  if (requiresProvisioning && !packageManagerResolution.ok) {
+    const code = packageManagerResolution.code === 'CONFLICTING_LOCKFILES'
+      ? 'CONFLICTING_LOCKFILES'
+      : 'DEPENDENCY_SETUP_UNSAFE';
+    return finish('APPLIES_CLEANLY', code, packageManagerResolution.message, { files: preview.changed });
+  }
+
+  try {
+    ({ runtime } = await chooseRuntime());
+  } catch (error) {
+    const code = requiresProvisioning
+      ? 'DEPENDENCY_SETUP_UNSAFE'
+      : 'ISOLATION_UNAVAILABLE';
+    return finish('APPLIES_CLEANLY', code, error.message, { files: preview.changed });
+  }
+
+  const baseArgv = planArgv(plan);
+  const managerCommand = packageManagerResolution.install?.command;
+  let argv = baseArgv;
+  if (packageManagerResolution.corepack && ['node-npm-test', 'jest'].includes(plan.adapterId)) {
+    argv = [...managerCommand, ...baseArgv.slice(1)];
+  } else if (managerCommand && plan.adapterId === 'vitest') {
+    const binaryArgs = baseArgv.slice(2);
+    const family = packageManagerResolution.family;
+    if (family === 'npm' && packageManagerResolution.corepack) {
+      argv = [...managerCommand, 'exec', '--offline', '--no', '--', ...binaryArgs];
+    } else if (family !== 'npm') {
+      argv = [...managerCommand, ...(family === 'pnpm' ? ['exec'] : []), ...binaryArgs];
+    }
+  }
+  const cacheDir = '/workspace/.stackscope-deps';
+  const env = {
+    ...packageManagerEnv(packageManagerResolution.family, { cacheDir }),
+    HOME: '/tmp',
+    CI: '1',
+    COREPACK_HOME: `${cacheDir}/corepack`,
+    COREPACK_ENABLE_NETWORK: '0',
+  };
 
   // --- the baseline: the same command, before the patch --------------------
-  if (plan.requiresInstall && (await needsInstall(checkoutRoot))) {
-    const install = plan.install;
-    if (install?.command?.length) {
-      // The install runs on the host, not in the container.
-      //
-      // The container has no network and a read-only mount, so `npm ci` can
-      // neither reach a registry nor write node_modules - it would fail for
-      // every project that has dependencies. On the host it is safe, because
-      // the install policy forbids lifecycle scripts: `npm ci --ignore-scripts`
-      // fetches and unpacks packages but never runs a line of their code. The
-      // *test* command is what runs untrusted code, and that still runs in the
-      // container with no network.
-      const installed = await runCommand({
-        argv: [...install.command, ...(install.args ?? [])],
-        cwd: checkoutRoot,
-        root: sandboxRoot,
-        timeoutMs: config.execution.setupTimeoutMs,
+  if (requiresProvisioning) {
+    // The install runs inside the container, with the network restricted to
+    // the package registries and with the lifecycle scripts disabled.
+    //
+    // It used to run on the host. That was a mistake: an install runs the
+    // repository's own build logic, and the host is not a boundary. Now an
+    // install that cannot be contained is not performed at all, and the
+    // reason is reported as DEPENDENCY_SETUP_UNSAFE.
+    const before = await fingerprintRepository(checkoutRoot, { installation: true, preInstall: true });
+    if (!before.stable) return finish('APPLIES_CLEANLY', 'DEPENDENCY_SETUP_UNSAFE',
+      'The original files could not be fingerprinted before provisioning.', { files: preview.changed });
+    const provisioning = await provisionDependencies({
+      checkoutRoot,
+      plan,
+      resolution: packageManagerResolution,
+      sandboxRoot,
+      runtime,
+      signal,
+    });
+    signal?.throwIfAborted();
+
+    provisioningEvidence = provisioning;
+    if (provisioning.status === 'installed') {
+      const after = await fingerprintRepository(checkoutRoot, {
+        installation: true, preservedPaths: before.preservedPaths,
       });
-      if (installed.exitCode !== 0) {
-        return finish('APPLIES_CLEANLY', 'SETUP_FAILED', `exit code ${installed.exitCode}`);
+      if (!after.stable || before.fingerprint !== after.fingerprint) {
+        return finish('APPLIES_CLEANLY', 'DEPENDENCY_SETUP_UNSAFE',
+          'Dependency setup changed repository files.', { files: preview.changed });
       }
+    }
+
+    if (provisioning.status === 'unsafe') {
+      return finish('APPLIES_CLEANLY', 'DEPENDENCY_SETUP_UNSAFE', provisioning.message, {
+        baseline: null,
+        files: preview.changed,
+      });
+    }
+    if (provisioning.status === 'failed') {
+      return finish('APPLIES_CLEANLY', 'SETUP_FAILED', provisioning.message, {
+        baseline: null,
+        files: preview.changed,
+      });
     }
   }
 
-  const baseline = await runIsolatedOrLocal({ argv, cwd: checkoutRoot, root: sandboxRoot, timeoutMs });
+  const runTests = (cwd) => {
+    signal?.throwIfAborted();
+    return executeTests({ argv, cwd, root: sandboxRoot, timeoutMs, runtime, env, signal });
+  };
+  const infrastructureError = (result) =>
+    result.infrastructureError || result.signal || !Number.isInteger(result.exitCode);
+  let baseline;
+  const baselineRoot = await mkdtemp(path.join(sandboxRoot, 'baseline-'));
+  try {
+    const baselineCheckout = path.join(baselineRoot, 'repo');
+    await cp(checkoutRoot, baselineCheckout, { recursive: true, verbatimSymlinks: true });
+    baseline = await runTests(baselineCheckout);
+  } catch (error) {
+    return finish('APPLIES_CLEANLY', 'EXECUTION_INFRASTRUCTURE', error.message, { files: preview.changed });
+  } finally {
+    await rm(baselineRoot, { recursive: true, force: true });
+  }
 
-  if (baseline.timedOut) {
-    return finish('APPLIES_CLEANLY', 'BASELINE_TIMEOUT', null, { baseline: summarise(baseline, argv) });
+  if (baseline.timedOut || infrastructureError(baseline)) {
+    return finish('APPLIES_CLEANLY', baseline.timedOut ? 'BASELINE_TIMEOUT' : 'EXECUTION_INFRASTRUCTURE',
+      baseline.infrastructureError, { baseline: summarise(baseline, argv), files: preview.changed });
   }
   if (baseline.exitCode === 0) {
     return finish(
@@ -242,6 +523,22 @@ export async function verifyDiff({
       null,
       { baseline: summarise(baseline, argv) },
     );
+  }
+
+  let baselineCases = null;
+  if (expectedFailure) {
+    const output = redactSecrets(testOutput(baseline));
+    const observed = analyzeFailure(output, {
+      roots: ['/workspace'],
+    });
+    baselineCases = reportedCases(output);
+    if (baseline.truncated || !expectedFailure.signature || !reportsTestResult(output, true) ||
+        observed.category !== expectedFailure.category || observed.signature !== expectedFailure.signature ||
+        !matchesCiCases(expectedFailure.failingTests, observed.failingTests)) {
+      return finish('APPLIES_CLEANLY', 'BASELINE_FAILURE_MISMATCH', null, {
+        baseline: summarise(baseline, argv), files: preview.changed,
+      });
+    }
   }
 
   // --- apply the patch ------------------------------------------------------
@@ -253,15 +550,27 @@ export async function verifyDiff({
   }
 
   // A patch that changes a test proves nothing, so it is refused before the
-  // patched run happens. The baseline is kept, because it is still evidence
-  // that the failure was real.
-  const touchedTests = applied.changed.filter((file) => isTestPath(file));
-  if (touchedTests.length > 0) {
+  // patched run happens - unless the user has explicitly acknowledged that
+  // the patch changes a test file.
+  //
+  // The acknowledgement is a *separate* decision from the consent to
+  // execute repository code. They are different questions with different
+  // answers, and one flag for both would mean a user who acknowledged a
+  // test change had silently granted execution, or that a user who granted
+  // execution had silently acknowledged a test change.
+  const touchedTests = [];
+  for (const file of applied.changed) {
+    if (isTestFile(file, originalContents.get(file)) || isTestFile(file, await reader.readFile(file))) {
+      touchedTests.push(file);
+    }
+  }
+  if (touchedTests.length > 0 && !testsModifiedAcknowledged) {
     return finish('UNVERIFIED', 'PATCH_MODIFIES_TESTS', touchedTests.join(', '), {
       baseline: summarise(baseline, argv),
       files: applied.changed,
     });
   }
+  const testsModified = touchedTests.length > 0;
 
   // A patch that changes what the run *is* proves nothing either.
   //
@@ -278,6 +587,12 @@ export async function verifyDiff({
   // the script it runs is rewritten, so comparing the argv alone would miss
   // exactly the case that matters.
   const patchedFiles = await reader.listFiles();
+  const configurationChanges = applied.changed.filter(isRunnerConfiguration);
+  if (configurationChanges.length > 0) {
+    return finish('UNVERIFIED', 'PATCH_CHANGES_TEST_COMMAND', configurationChanges.join(', '), {
+      baseline: summarise(baseline, argv), files: applied.changed,
+    });
+  }
   const patchedInputs = new Map();
   const patchedTrackingRead = async (relative) => {
     const text = await reader.readFile(relative);
@@ -308,7 +623,7 @@ export async function verifyDiff({
   }
 
   const patchedArgv = planArgv(patchedPlan);
-  if (!sameCommand(argv, patchedArgv) || patchedPlan.displayCommand !== plan.displayCommand) {
+  if (!sameCommand(baseArgv, patchedArgv) || patchedPlan.displayCommand !== plan.displayCommand) {
     return finish(
       'UNVERIFIED',
       'PATCH_CHANGES_TEST_COMMAND',
@@ -321,13 +636,26 @@ export async function verifyDiff({
   }
 
   // --- the same command, after the patch ------------------------------------
-  const patched = await runIsolatedOrLocal({ argv, cwd: checkoutRoot, root: sandboxRoot, timeoutMs });
+  let patched;
+  try {
+    patched = await runTests(checkoutRoot);
+  } catch (error) {
+    return finish('APPLIES_CLEANLY', 'EXECUTION_INFRASTRUCTURE', error.message, {
+      baseline: summarise(baseline, argv), files: applied.changed,
+    });
+  }
 
   if (patched.timedOut) {
     return finish('APPLIES_CLEANLY', 'PATCHED_TIMEOUT', null, {
       baseline: summarise(baseline, argv),
       patched: summarise(patched, argv),
       files: applied.changed,
+    });
+  }
+  if (infrastructureError(patched) || baseline.isolation !== patched.isolation ||
+      ([baseline, patched].some((result) => result.isolation !== runtime))) {
+    return finish('APPLIES_CLEANLY', 'EXECUTION_INFRASTRUCTURE', patched.infrastructureError, {
+      baseline: summarise(baseline, argv), patched: summarise(patched, argv), files: applied.changed,
     });
   }
   if (patched.exitCode !== 0) {
@@ -338,13 +666,32 @@ export async function verifyDiff({
     });
   }
 
-  logger.info({ files: applied.changed }, 'patch verified by two real test runs');
-  return finish('VERIFIED', null, null, {
-    reason: VERIFIED_REASON,
+  const results = {
     baseline: summarise(baseline, argv),
     patched: summarise(patched, argv),
     files: applied.changed,
-  });
+    testsModified,
+    touchedTests,
+  };
+  if (testsModified) {
+    return finish('APPLIES_CLEANLY', 'PATCH_MODIFIES_TESTS', touchedTests.join(', '), results);
+  }
+  const output = redactSecrets(testOutput(patched));
+  const emptySuite = /^\s*(?:# tests 0\b|(?:Tests|Test Suites)\s*:?\s*0\b|no test files found|no tests found)/im;
+  const patchedCases = baselineCases ? reportedCases(output) : null;
+  const sameCasesPassed = !baselineCases || (
+    baselineCases.complete && patchedCases.complete && baselineCases.failing > 0 &&
+    baselineCases.total === patchedCases.total &&
+    baselineCases.results.size === patchedCases.results.size &&
+    [...baselineCases.results.keys()].every((name) => patchedCases.results.get(name) === true)
+  );
+  if (patched.truncated || !sameCasesPassed ||
+      (expectedFailure && !reportsTestResult(output, false)) || emptySuite.test(output)) {
+    return finish('APPLIES_CLEANLY', 'PATCHED_TESTS_UNCONFIRMED', null, results);
+  }
+
+  logger.info({ files: applied.changed }, 'patch verified by two real test runs');
+  return finish('VERIFIED', null, null, { ...results, reason: VERIFIED_REASON });
 }
 
 export default verifyDiff;

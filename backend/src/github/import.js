@@ -10,10 +10,12 @@
 // by path, so the worker does not have to know where a checkout came from.
 import path from 'node:path';
 
-import { config } from '../config.js';
+import { config, githubRegistry } from '../config.js';
 import { logger } from '../logger.js';
 import { extractStreamTo } from '../security/archive.js';
-import { createGitHubClient, parseRunUrl, GitHubError } from './client.js';
+import { createGitHubClient, GitHubError } from './client.js';
+import { parseGitHubUrl, URL_KINDS } from './url.js';
+import { classifyRun } from './resolve.js';
 import { createWorkspace, removeWorkspace } from '../sandbox/workspace.js';
 
 /**
@@ -21,15 +23,25 @@ import { createWorkspace, removeWorkspace } from '../sandbox/workspace.js';
  *
  * @param {object} options
  * @param {string} options.runUrl
+ * @param {string} [options.jobId]     the job to import, when the link named one
  * @param {object} [options.client]   a GitHub client (injectable for tests)
  * @returns {Promise<{owner, repo, workflowRunId, run, job, logText, checkoutPath, workspaceId}>}
  */
-export async function importWorkflowRun({ runUrl, client } = {}) {
-  const coordinates = parseRunUrl(runUrl);
-  if (!coordinates) {
-    throw new GitHubError('That does not look like a GitHub Actions run URL.', {
-      code: 'invalid_run_url',
-    });
+export async function importWorkflowRun({
+  runUrl, jobId, client, expectedRepositoryId, expectedHeadSha, expectedRunAttempt,
+} = {}) {
+  let parsed;
+  try {
+    parsed = parseGitHubUrl(runUrl, { registry: githubRegistry });
+  } catch (error) {
+    throw new GitHubError(error.message, { code: error.code ?? 'invalid_run_url' });
+  }
+
+  if (parsed.kind !== URL_KINDS.RUN && parsed.kind !== URL_KINDS.JOB) {
+    throw new GitHubError(
+      'That link does not point at a single workflow run. Open the run in GitHub and copy its address.',
+      { code: 'invalid_run_url' },
+    );
   }
 
   // The mode is checked before anything is fetched.
@@ -47,43 +59,67 @@ export async function importWorkflowRun({ runUrl, client } = {}) {
   }
 
   const github = client ?? createGitHubClient();
-  const { owner, repo, workflowRunId } = coordinates;
+  const { owner, repo } = parsed;
+  const workflowRunId = parsed.runId;
+  const instanceId = parsed.instanceId;
 
-  const workflowRun = await github.getWorkflowRun(coordinates);
-  const jobs = await github.listJobs(coordinates);
+  const workflowRun = await github.getWorkflowRun({ owner, repo, workflowRunId, instanceId });
+  if (String(workflowRun.id) !== workflowRunId ||
+      (expectedRepositoryId && workflowRun.repositoryId !== String(expectedRepositoryId)) ||
+      (expectedHeadSha && workflowRun.headSha !== expectedHeadSha) ||
+      (expectedRunAttempt && workflowRun.runAttempt !== expectedRunAttempt)) {
+    throw new GitHubError('The selected workflow attempt changed. Resolve the link again to see the latest attempt.', {
+      code: 'workflow_attempt_changed',
+    });
+  }
+  if (classifyRun(workflowRun).classification !== 'failed') {
+    throw new GitHubError('The workflow has no confirmed failure to investigate.', { code: 'run_not_failed' });
+  }
+  jobId ??= parsed.jobId;
+  const jobs = await github.listJobs({ owner, repo, workflowRunId, runAttempt: workflowRun.runAttempt, instanceId });
 
-  // The failing job is the interesting one. If nothing failed, there is
-  // nothing to investigate and saying so is more useful than investigating a
-  // green run.
-  const failedJob =
-    jobs.find((job) => job.conclusion === 'failure') ??
-    jobs.find((job) => job.conclusion && job.conclusion !== 'success') ??
-    jobs[0] ??
-    null;
+  // The job to investigate.
+  //
+  // A link that names a job identifies it exactly. Otherwise the failing job
+  // is the interesting one: the first job that failed, or - when nothing
+  // failed but something did not succeed - the first job with a conclusion
+  // that is not "success".
+  let failedJob = null;
+  if (jobId) {
+    failedJob = jobs.find((job) => job.id === String(jobId)) ?? null;
+    if (!failedJob) {
+      throw new GitHubError(
+        `Job ${jobId} does not belong to workflow run ${workflowRunId}.`,
+        { code: 'job_run_mismatch' },
+      );
+    }
+  } else {
+    failedJob = jobs.find((job) => classifyRun(job).classification === 'failed') ?? null;
+  }
 
   if (!failedJob) {
     throw new GitHubError('That workflow run has no jobs to investigate.', {
       code: 'no_jobs',
     });
   }
-  if (failedJob.conclusion && failedJob.conclusion !== 'failure') {
+  if (classifyRun(failedJob).classification !== 'failed') {
     throw new GitHubError(
       `The job "${failedJob.name}" concluded with "${failedJob.conclusion}", so there is no failure to investigate.`,
       { code: 'run_not_failed' },
     );
   }
 
-  const logText = await github.getJobLog({ owner, repo, jobId: failedJob.id });
+  const logText = await github.getJobLog({ owner, repo, jobId: failedJob.id, instanceId });
 
   // --- the source -------------------------------------------------------------
-  const ref = workflowRun.headSha ?? workflowRun.headBranch;
+  const ref = workflowRun.headSha;
   if (!ref) {
     throw new GitHubError('That workflow run has no commit to fetch the source from.', {
       code: 'no_source_ref',
     });
   }
 
-  const archive = await github.getSourceArchive({ owner, repo, ref });
+  const archive = await github.getSourceArchive({ owner, repo, ref, instanceId });
 
   const workspace = await createWorkspace({ root: config.sandboxRoot, label: 'import' });
   let checkoutPath;
@@ -107,7 +143,10 @@ export async function importWorkflowRun({ runUrl, client } = {}) {
   );
 
   return {
-    ...coordinates,
+    owner,
+    repo,
+    workflowRunId,
+    instanceId,
     workflowRun,
     job: failedJob,
     logText,

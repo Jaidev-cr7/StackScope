@@ -10,7 +10,8 @@
 // GitHub archive is attacker-controlled too. `path.join(root, userPath)`
 // silently escapes with `..`, and the next line is `readFile`.
 import path from 'node:path';
-import { realpath, stat, readFile } from 'node:fs/promises';
+import { constants } from 'node:fs';
+import { open, realpath, stat } from 'node:fs/promises';
 
 export class PathViolationError extends Error {
   constructor(message, requested) {
@@ -186,25 +187,46 @@ export async function resolveRealInside(root, requested) {
 }
 
 /** Read a text file from inside a root, with a hard byte cap. */
-export async function readTextFileInside(root, requested, { maxBytes = 512 * 1024 } = {}) {
+export async function readTextFileInside(root, requested, { maxBytes = 512 * 1024, allowPath = () => true } = {}) {
   const { path: absolute, exists } = await resolveRealInside(root, requested);
   if (!exists) {
     const error = new Error(`No such file in the checkout: ${requested}`);
     error.code = 'ENOENT';
     throw error;
   }
-  const info = await stat(absolute);
-  if (!info.isFile()) {
-    const error = new Error(`Not a regular file: ${requested}`);
-    error.code = 'NOT_A_FILE';
-    throw error;
+  const checkout = await realpath(root);
+  const relative = path.relative(checkout, absolute);
+  if (!allowPath(relative)) {
+    throw new PathViolationError('This file is excluded from repository analysis.', requested);
   }
-  if (info.size > maxBytes) {
-    const error = new Error(`File is larger than the ${maxBytes} byte read limit: ${requested}`);
-    error.code = 'FILE_TOO_LARGE';
-    throw error;
+
+  const file = await open(absolute, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    if (process.platform === 'linux' && await realpath(`/proc/self/fd/${file.fd}`) !== absolute) {
+      throw new PathViolationError('The file resolved to a different path during the read.', requested);
+    }
+    const info = await file.stat();
+    if (!info.isFile()) throw Object.assign(new Error('Not a regular file.'), { code: 'NOT_A_FILE' });
+    if (info.size > maxBytes) {
+      throw Object.assign(new Error(`File is larger than the ${maxBytes} byte read limit: ${requested}`), { code: 'FILE_TOO_LARGE' });
+    }
+
+    const buffer = Buffer.alloc(info.size + 1);
+    let offset = 0;
+    while (offset < buffer.length) {
+      const { bytesRead } = await file.read(buffer, offset, buffer.length - offset, offset);
+      if (!bytesRead) break;
+      offset += bytesRead;
+    }
+    const after = await file.stat();
+    if (offset !== info.size || after.size !== info.size ||
+        after.mtimeMs !== info.mtimeMs || after.ctimeMs !== info.ctimeMs) {
+      throw new PathViolationError('The file changed during the read.', requested);
+    }
+    return { path: absolute, relative, content: buffer.toString('utf8', 0, offset), size: offset };
+  } finally {
+    await file.close();
   }
-  return { path: absolute, relative: path.relative(path.resolve(root), absolute), content: await readFile(absolute, 'utf8'), size: info.size };
 }
 
 /** True when a path is readable and is a regular file, without throwing. */

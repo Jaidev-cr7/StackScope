@@ -24,6 +24,7 @@ import dotenv from 'dotenv';
 import { z } from 'zod';
 
 import { registerSecret } from './security/redact.js';
+import { buildInstanceRegistry, parseEnterpriseInstances } from './github/instances.js';
 
 export const backendRoot = path.resolve(fileURLToPath(new URL('..', import.meta.url)));
 export const repoRoot = path.resolve(backendRoot, '..');
@@ -139,12 +140,45 @@ const envSchema = z.object({
   LLM_CACHE_DIR: optionalString(),
 
   GITHUB_TOKEN: optionalString(),
+  GITHUB_WEBHOOK_SECRET: optionalString(),
+  GITHUB_INSTANCE_WEBHOOK_SECRETS: optionalString(),
+  GITHUB_PRIVATE_USER_IDS: optionalString(),
+  GITHUB_INSTANCE_TOKENS: optionalString(),
+  GITHUB_REPOSITORY_OWNERS: optionalString(),
   GITHUB_MODE: z.enum(['live', 'replay']).default('replay'),
+  // The browser origin of the GitHub installation and the origin its API
+  // lives on. They are separate settings because they are separate hosts on
+  // public GitHub, and because an Enterprise installation puts its API under
+  // a path prefix.
+  GITHUB_WEB_URL: httpUrl('GITHUB_WEB_URL').default('https://github.com'),
   GITHUB_API_URL: httpUrl('GITHUB_API_URL').default('https://api.github.com'),
+  GITHUB_API_VERSION: optionalString(),
+  GITHUB_DOWNLOAD_ORIGINS: optionalString(),
+  // Explicitly configured GitHub Enterprise Server installations, as a JSON
+  // array of `{ name?, webUrl, apiUrl }` objects. Nothing is trusted unless
+  // it is listed here.
+  GITHUB_ENTERPRISE_INSTANCES: optionalString(),
 
   ALLOW_REPO_EXECUTION: z.string().optional(),
   EXECUTION_TIMEOUT_MS: z.coerce.number().int().min(1_000).max(3_600_000).default(300_000),
   EXECUTION_SETUP_TIMEOUT_MS: z.coerce.number().int().min(1_000).max(3_600_000).default(600_000),
+
+  // Which container runtime executes a checkout.
+  //
+  //   auto    gVisor when it is available, Docker otherwise
+  //   gvisor  gVisor only; nothing runs when it is missing
+  //   docker  Docker only
+  //
+  // There is no silent downgrade: `gvisor` refuses rather than falling back
+  // to Docker, because the record of what ran has to be exact.
+  SANDBOX_RUNTIME: z.enum(['auto', 'docker', 'gvisor']).default('auto'),
+  // Refuse to run untrusted code unless the strongest configured runtime is
+  // available.
+  SANDBOX_STRICT_ISOLATION: z.string().optional(),
+  // The image the runner uses.
+  SANDBOX_IMAGE: optionalString(),
+  // The package registries a dependency install is allowed to reach.
+  SANDBOX_ALLOWED_REGISTRIES: optionalString(),
 
   DATABASE_PATH: optionalString(),
   SANDBOX_ROOT: optionalString(),
@@ -297,6 +331,40 @@ if (suspiciousKeys.length > 0) {
   );
 }
 
+function parseGitHubMap(raw, key, schema) {
+  if (!raw) return Object.freeze({});
+  try {
+    const result = z.record(schema).safeParse(JSON.parse(raw));
+    if (result.success) return Object.freeze(result.data);
+  } catch {
+    // The configuration error identifies the setting without echoing values.
+  }
+  throw new Error(`${key} must be a JSON object with valid values.`);
+}
+
+// Build the trust registry before checking instance-specific credentials.
+export const githubRegistry = Object.freeze(buildInstanceRegistry({
+  webUrl: env.GITHUB_WEB_URL,
+  apiUrl: env.GITHUB_API_URL,
+  apiVersion: env.GITHUB_API_VERSION,
+  downloadOrigins: env.GITHUB_DOWNLOAD_ORIGINS?.split(',').map((origin) => origin.trim()),
+  enterpriseInstances: parseEnterpriseInstances(env.GITHUB_ENTERPRISE_INSTANCES),
+}));
+const githubInstanceTokens = parseGitHubMap(env.GITHUB_INSTANCE_TOKENS, 'GITHUB_INSTANCE_TOKENS', z.string().trim().min(8));
+const githubInstanceWebhookSecrets = parseGitHubMap(
+  env.GITHUB_INSTANCE_WEBHOOK_SECRETS, 'GITHUB_INSTANCE_WEBHOOK_SECRETS', z.string().trim().min(1),
+);
+const additionalInstances = githubRegistry.instances.slice(1);
+if (Object.keys(githubInstanceWebhookSecrets).some((id) => !additionalInstances.some((instance) => instance.id === id))) {
+  throw new Error('GITHUB_INSTANCE_WEBHOOK_SECRETS keys must name additional configured GitHub instances.');
+}
+const webhookSecrets = [env.GITHUB_WEBHOOK_SECRET, ...Object.values(githubInstanceWebhookSecrets)].filter(Boolean);
+if (new Set(webhookSecrets).size !== webhookSecrets.length) {
+  throw new Error('Configure a distinct GitHub webhook secret for each instance.');
+}
+const hasGitHubCredentials = Boolean(env.GITHUB_TOKEN) ||
+  githubRegistry.instances.some((instance) => Object.hasOwn(githubInstanceTokens, instance.id));
+
 const isProduction = env.NODE_ENV === 'production';
 
 const frontendOrigins = (env.FRONTEND_ORIGIN || 'http://localhost:5173')
@@ -346,9 +414,9 @@ if (isProduction) {
     );
   }
 
-  if (env.GITHUB_MODE === 'live' && !(env.GITHUB_TOKEN ?? '').trim()) {
+  if (env.GITHUB_MODE === 'live' && !hasGitHubCredentials) {
     productionProblems.push(
-      'GITHUB_MODE=live requires GITHUB_TOKEN. GitHub refuses the job log without a token, ' +
+      'GITHUB_MODE=live requires GITHUB_TOKEN or a configured GITHUB_INSTANCE_TOKENS entry. GitHub refuses the job log without a token, ' +
         'so an import could be listed but never analysed.',
     );
   }
@@ -404,13 +472,38 @@ export const config = Object.freeze({
   github: Object.freeze({
     mode: env.GITHUB_MODE,
     token: env.GITHUB_TOKEN || '',
+    webhookSecret: env.GITHUB_WEBHOOK_SECRET || '',
+    instanceTokens: githubInstanceTokens,
+    instanceWebhookSecrets: githubInstanceWebhookSecrets,
+    repositoryOwners: parseGitHubMap(env.GITHUB_REPOSITORY_OWNERS, 'GITHUB_REPOSITORY_OWNERS', z.array(z.string().min(1))),
+    privateUserIds: Object.freeze((env.GITHUB_PRIVATE_USER_IDS || '').split(',').map((id) => id.trim()).filter(Boolean)),
     apiUrl: env.GITHUB_API_URL.replace(/\/+$/, ''),
+    webUrl: env.GITHUB_WEB_URL.replace(/\/+$/, ''),
   }),
 
   execution: Object.freeze({
     allowed: boolish(env.ALLOW_REPO_EXECUTION, false),
     timeoutMs: env.EXECUTION_TIMEOUT_MS,
     setupTimeoutMs: env.EXECUTION_SETUP_TIMEOUT_MS,
+    /**
+     * Which container runtime runs a checkout.
+     */
+    runtime: env.SANDBOX_RUNTIME,
+    /**
+     * Whether the strongest configured runtime is mandatory.
+     *
+     * With it on, a checkout is not run at all unless the requested runtime
+     * is the one that actually runs it.
+     */
+    strictIsolation: boolish(env.SANDBOX_STRICT_ISOLATION, false),
+    image: env.SANDBOX_IMAGE || 'node:22-bookworm-slim',
+    /**
+     * The package registries a dependency install may reach.
+     */
+    allowedRegistries: (env.SANDBOX_ALLOWED_REGISTRIES || '')
+      .split(',')
+      .map((entry) => entry.trim().toLowerCase())
+      .filter(Boolean),
     /**
      * Whether the executor must run inside a container.
      *
@@ -420,7 +513,7 @@ export const config = Object.freeze({
      * server.js refuses to serve with execution enabled and no container
      * runtime available.
      */
-    requireIsolation: isProduction,
+    requireIsolation: true,
   }),
 
   databasePath: env.DATABASE_PATH
@@ -433,7 +526,6 @@ export const config = Object.freeze({
 });
 
 // The application's own live secrets are registered with the redactor.
-//
 // The redactor's patterns catch credential *shapes* - a GitHub token, a JWT,
 // an `API_KEY=...` assignment. A secret that does not look like anything in
 // particular - a private repository's deploy key, a token with an unusual
@@ -446,6 +538,9 @@ export const config = Object.freeze({
 // log anything.
 registerSecret(config.llm.apiKey);
 registerSecret(config.github.token);
+registerSecret(config.github.webhookSecret);
+for (const secret of Object.values(config.github.instanceWebhookSecrets)) registerSecret(secret);
+for (const token of Object.values(config.github.instanceTokens)) registerSecret(token);
 registerSecret(config.jwtSecret);
 
 // True when the app could actually reach a live model, and what to tell the
@@ -472,7 +567,7 @@ export function llmAvailability() {
 }
 
 export function githubAvailability() {
-  const configured = Boolean(config.github.token);
+  const configured = hasGitHubCredentials;
   const mode = config.github.mode;
   return {
     mode,

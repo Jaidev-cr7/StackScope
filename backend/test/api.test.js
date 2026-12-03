@@ -11,6 +11,9 @@
 //     the file really contains what was claimed.
 import { describe, it, expect, beforeAll, beforeEach, afterAll } from 'vitest';
 import request from 'supertest';
+import express from 'express';
+import { createHmac } from 'node:crypto';
+import { gzipSync } from 'node:zlib';
 import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -22,9 +25,13 @@ import { createAuthLimiters } from '../src/auth/routes.js';
 import * as users from '../src/db/repos/users.js';
 import * as runs from '../src/db/repos/runs.js';
 import * as events from '../src/db/repos/events.js';
+import * as jobs from '../src/db/repos/jobs.js';
 import { investigateRun } from '../src/worker.js';
 import { validateCitations } from '../src/agent/citations.js';
 import { config } from '../src/config.js';
+import { buildInstanceRegistry, normalizeInstance } from '../src/github/instances.js';
+import { githubWebhookRoutes } from '../src/routes/githubWebhook.js';
+import { trackWorkflowRun } from '../src/tracking/workflow.js';
 
 const PASSWORD = 'correct-horse-battery-staple';
 
@@ -69,6 +76,141 @@ describe('health', () => {
     const response = await request(app).get('/api/nope');
     expect(response.status).toBe(404);
     expect(response.body.error).toBe('not_found');
+  });
+});
+
+describe('signed GitHub tracking notifications', () => {
+  const secret = 'synthetic-signing-secret';
+  const delivery = '7c419963-c0cf-4fe1-991c-5064fc7d6064';
+  const completed = JSON.stringify({
+    action: 'completed',
+    repository: { id: 11 },
+    workflow_run: { id: 12, conclusion: 'success' },
+  });
+  const signature = `sha256=${createHmac('sha256', secret).update(completed).digest('hex')}`;
+
+  function deliver(target, body = completed) {
+    return request(target).post('/api/webhooks/github')
+      .set('Content-Type', 'application/json')
+      .set('X-GitHub-Event', 'workflow_run')
+      .set('X-GitHub-Delivery', delivery)
+      .set('X-Hub-Signature-256', signature)
+      .send(body);
+  }
+
+  it('keeps notifications disabled in replay and rejects tampered bodies', async () => {
+    expect((await deliver(app)).status).toBe(503);
+    const mock = createApp({ db, githubClient: {}, webhookSecret: secret });
+    expect((await deliver(mock, completed.replace('success', 'failure'))).status).toBe(401);
+    expect(db.prepare('SELECT 1 FROM webhook_deliveries WHERE delivery_id = ?').get(delivery)).toBeUndefined();
+  });
+
+  it('wakes only matching pending tracking jobs and deduplicates the delivery', async () => {
+    const mock = createApp({ db, githubClient: {}, webhookSecret: secret });
+    function tracked(userId, repositoryId) {
+      const run = runs.createRun(db, {
+        userId, sourceType: 'github', sourceRef: 'owner/repository#12',
+        state: 'TRACKING', workflowRunId: '12',
+        githubRepositoryId: repositoryId, githubInstanceId: 'github.com',
+      });
+      return jobs.enqueue(db, { runId: run.id, kind: 'track_workflow', delayMs: 60_000 }).job;
+    }
+    const matching = tracked(alice.id, '11');
+    const other = tracked(bob.id, '99');
+    const count = db.prepare('SELECT COUNT(*) as count FROM jobs').get().count;
+
+    expect((await deliver(mock)).status).toBe(202);
+    expect(jobs.getJob(db, matching.id).available_at < matching.available_at).toBe(true);
+    expect(jobs.getJob(db, other.id).available_at).toBe(other.available_at);
+    expect((await deliver(mock)).status).toBe(202);
+    expect(db.prepare('SELECT COUNT(*) as count FROM webhook_deliveries WHERE delivery_id = ?').get(delivery).count).toBe(1);
+    expect(db.prepare('SELECT COUNT(*) as count FROM jobs').get().count).toBe(count);
+  });
+
+  it('uses the original JSON bytes, accepts ping, and rejects unsupported webhook encodings', async () => {
+    const mock = createApp({ db, githubClient: {}, webhookSecret: secret });
+    const raw = `{\n  "zen": "${'x'.repeat(300 * 1024)}"\n}\n`;
+    const rawSignature = `sha256=${createHmac('sha256', secret).update(raw).digest('hex')}`;
+    const ping = (body) => request(mock).post('/api/webhooks/github')
+      .set('Content-Type', 'application/json')
+      .set('X-GitHub-Event', 'ping')
+      .set('X-GitHub-Delivery', '561543d1-5cca-4bf7-af5f-7d19d0d5acc9')
+      .set('X-Hub-Signature-256', rawSignature).send(body);
+    expect((await ping(raw)).status).toBe(202);
+    expect((await ping(raw.trim())).status).toBe(401);
+    const compressed = await request(mock).post('/api/webhooks/github')
+      .set('Content-Type', 'application/json').set('Content-Encoding', 'gzip')
+      .send(gzipSync(raw));
+    expect(compressed.status).toBe(415);
+  });
+
+  it('lets the GitHub API decide how a woken run finished', async () => {
+    const target = createApp({ db, githubClient: {}, webhookSecret: secret });
+    const run = runs.createRun(db, {
+      userId: alice.id, sourceType: 'github', sourceRef: 'owner/repository#23',
+      state: 'TRACKING', workflowRunId: '23',
+      githubRepositoryId: '21', githubInstanceId: 'github.com',
+      tracking: { owner: 'owner', repo: 'repository', workflowRunId: '23', runAttempt: 1, headSha: 'abc' },
+    });
+    const job = jobs.enqueue(db, { runId: run.id, kind: 'track_workflow', delayMs: 60_000 }).job;
+    const raw = JSON.stringify({
+      action: 'completed', repository: { id: 21 }, workflow_run: { id: 23, conclusion: 'failure' },
+    });
+    const notification = await request(target).post('/api/webhooks/github')
+      .set('Content-Type', 'application/json')
+      .set('X-GitHub-Event', 'workflow_run')
+      .set('X-GitHub-Delivery', '2c7bb911-11df-4db0-8cf6-a89dbacb54bd')
+      .set('X-Hub-Signature-256', `sha256=${createHmac('sha256', secret).update(raw).digest('hex')}`)
+      .send(raw);
+
+    expect(notification.status).toBe(202);
+    expect(jobs.getJob(db, job.id).available_at < job.available_at).toBe(true);
+    expect(runs.getRun(db, alice.id, run.id).state).toBe('TRACKING');
+    const result = await trackWorkflowRun(db, {
+      runId: run.id, userId: alice.id, job,
+      client: {
+        async getRepository() { return { id: '21', visibility: 'public' }; },
+        async getWorkflowRun() {
+          return { id: '23', repositoryId: '21', headSha: 'abc', runAttempt: 1, status: 'completed', conclusion: 'success' };
+        },
+      },
+    });
+    expect(result.outcome).toBe('finished');
+    expect(runs.getRun(db, alice.id, run.id)).toMatchObject({ state: 'COMPLETED', workflow_conclusion: 'success' });
+    expect(jobs.listJobsForRun(db, run.id).map((entry) => entry.kind)).toEqual(['track_workflow']);
+  });
+
+  it('authenticates and deduplicates an additional instance independently of the primary', async () => {
+    const enterpriseSecret = 'synthetic-enterprise-signing-secret';
+    const registry = buildInstanceRegistry({
+      webUrl: 'https://github.com', apiUrl: 'https://api.github.com',
+      enterpriseInstances: [normalizeInstance({
+        name: 'acme', webUrl: 'https://git.acme.test', apiUrl: 'https://git.acme.test/api/v3',
+      })],
+    });
+    const mock = express();
+    mock.use('/api/webhooks/github', githubWebhookRoutes({
+      db, registry, secret, enabled: true, instanceSecrets: { acme: enterpriseSecret },
+    }));
+    const run = runs.createRun(db, {
+      userId: alice.id, sourceType: 'github', sourceRef: 'owner/repository#12',
+      state: 'TRACKING', workflowRunId: '12', githubRepositoryId: '11', githubInstanceId: 'acme',
+    });
+    const job = jobs.enqueue(db, { runId: run.id, kind: 'track_workflow', delayMs: 60_000 }).job;
+    const notifyEnterprise = (signingSecret) => request(mock).post('/api/webhooks/github/acme')
+      .set('Content-Type', 'application/json')
+      .set('X-GitHub-Event', 'workflow_run')
+      .set('X-GitHub-Delivery', delivery)
+      .set('X-Hub-Signature-256', `sha256=${createHmac('sha256', signingSecret).update(completed).digest('hex')}`)
+      .send(completed);
+    expect((await notifyEnterprise(secret)).status).toBe(401);
+    expect((await deliver(mock)).status).toBe(202);
+    expect(jobs.getJob(db, job.id).available_at).toBe(job.available_at);
+    expect((await notifyEnterprise(enterpriseSecret)).status).toBe(202);
+    expect((await notifyEnterprise(enterpriseSecret)).status).toBe(202);
+    expect(jobs.getJob(db, job.id).available_at < job.available_at).toBe(true);
+    expect(db.prepare('SELECT instance_scope FROM webhook_deliveries WHERE delivery_id = ? ORDER BY instance_scope')
+      .pluck().all(delivery)).toEqual(['', 'acme']);
   });
 });
 
@@ -149,14 +291,17 @@ describe('authentication', () => {
     expect(third.body.error).toBe('too_many_requests');
   });
 
-  it('ends the session on logout', async () => {
+  it('revokes a copied cookie at logout without invalidating another login', async () => {
     const agent = request.agent(app);
-    await agent.post('/api/auth/login').send({ email: 'alice@example.com', password: PASSWORD });
-    const logout = await agent.post('/api/auth/logout');
-    expect(logout.status).toBe(200);
+    const login = await agent.post('/api/auth/login').send({ email: 'alice@example.com', password: PASSWORD });
+    const other = request.agent(app);
+    await other.post('/api/auth/login').send({ email: 'alice@example.com', password: PASSWORD });
+    const copiedCookie = login.headers['set-cookie'][0].split(';')[0];
 
-    const session = await agent.get('/api/auth/session');
-    expect(session.status).toBe(401);
+    expect((await agent.post('/api/auth/logout')).status).toBe(200);
+    expect((await agent.get('/api/auth/session')).status).toBe(401);
+    expect((await request(app).get('/api/auth/session').set('Cookie', copiedCookie)).status).toBe(401);
+    expect((await other.get('/api/auth/session')).status).toBe(200);
   });
 });
 

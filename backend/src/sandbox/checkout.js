@@ -8,23 +8,23 @@
 // reaches the filesystem: the paths are resolved against the checkout root and
 // re-checked, and a symlink is resolved before the read so a link inside the
 // checkout cannot point out of it.
-import { readdir } from 'node:fs/promises';
+import { readdir, realpath } from 'node:fs/promises';
 import path from 'node:path';
+import { EXCLUDED_DIRECTORIES, EXCLUDED_FILE_NAMES, EXCLUDED_FILE_SUFFIXES } from '../agent/fingerprint.js';
 
-import { resolveInside, resolveRealInside, readTextFileInside, isExcludedPath, isSecretPath, isBinaryPath } from '../security/paths.js';
+import { readTextFileInside, isExcludedPath, isSecretPath, isBinaryPath } from '../security/paths.js';
 
 /** Directories that are never worth listing or reading. */
-const SKIP_DIRECTORIES = new Set([
-  'node_modules',
-  '.git',
-  '.cache',
-  'dist',
-  'build',
-  'coverage',
-  '.next',
-  '.venv',
-  '__pycache__',
-]);
+const SKIP_DIRECTORIES = new Set(EXCLUDED_DIRECTORIES);
+
+function isToolPath(relative) {
+  if (typeof relative !== 'string' || isSecretPath(relative) || isBinaryPath(relative) || isExcludedPath(relative)) return false;
+  const parts = relative.replace(/\\/g, '/').split('/');
+  const filename = parts.pop();
+  return !parts.some((part) => SKIP_DIRECTORIES.has(part)) &&
+    !EXCLUDED_FILE_NAMES.includes(filename) &&
+    !EXCLUDED_FILE_SUFFIXES.some((suffix) => filename.endsWith(suffix));
+}
 
 /** How many files a listing will return at most. */
 const MAX_FILES = 5_000;
@@ -52,6 +52,7 @@ export async function listCheckoutFiles(root) {
     } catch {
       return;
     }
+    entries.sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
     for (const entry of entries) {
       if (results.length >= MAX_FILES) return;
       const relative = prefix ? `${prefix}/${entry.name}` : entry.name;
@@ -63,7 +64,7 @@ export async function listCheckoutFiles(root) {
         continue;
       }
       if (!entry.isFile()) continue;
-      if (isSecretPath(relative) || isBinaryPath(relative)) continue;
+      if (!isToolPath(relative)) continue;
       results.push(relative);
     }
   }
@@ -87,12 +88,14 @@ export function createCheckoutReader(root) {
       // A secret-looking file is not readable, even by an explicit path. The
       // listing excludes them, but the listing is not the only way in:
       // without this check the model could simply ask for `.env` by name.
-      if (isSecretPath(relative)) return null;
+      if (!isToolPath(relative)) return null;
 
       try {
         // `readTextFileInside` resolves the path, follows symlinks and
         // re-checks containment before it opens anything.
-        const result = await readTextFileInside(root, relative, { maxBytes: MAX_READ_BYTES });
+        const result = await readTextFileInside(await realpath(root), relative, {
+          maxBytes: MAX_READ_BYTES, allowPath: isToolPath,
+        });
         return result.content;
       } catch {
         return null;
@@ -109,13 +112,7 @@ export function createCheckoutReader(root) {
       if (typeof pattern !== 'string' || pattern.length === 0) return { error: 'invalid pattern' };
       if (pattern.length > MAX_PATTERN_LENGTH) return { error: 'the pattern is too long' };
 
-      let re;
-      try {
-        re = new RegExp(pattern, 'i');
-      } catch (error) {
-        return { error: `invalid pattern: ${error.message}` };
-      }
-
+      const needle = pattern.toLowerCase();
       const files = await listCheckoutFiles(root);
       const matches = [];
       for (const file of files) {
@@ -127,7 +124,7 @@ export function createCheckoutReader(root) {
         if (text === null) continue;
         const lines = text.split(/\r?\n/);
         for (let i = 0; i < lines.length && matches.length < limit; i += 1) {
-          if (re.test(lines[i])) {
+          if (lines[i].toLowerCase().includes(needle)) {
             matches.push({ file, line: i + 1, text: lines[i].trim().slice(0, 300) });
           }
         }

@@ -12,6 +12,7 @@
 //     token can outlive the account.
 import { verifyToken, COOKIE_NAME } from './tokens.js';
 import * as users from '../db/repos/users.js';
+import { canReadRun, getRun } from '../db/repos/runs.js';
 import * as audit from '../db/repos/audit.js';
 import { logger } from '../logger.js';
 
@@ -22,7 +23,7 @@ export function requireAuth(db) {
       return res.status(401).json({ error: 'authentication_required', message: 'Sign in to continue.' });
     }
 
-    const userId = verifyToken(token);
+    const userId = verifyToken(token, db);
     if (!userId) {
       return res.status(401).json({ error: 'invalid_session', message: 'Your session has expired. Sign in again.' });
     }
@@ -46,7 +47,7 @@ export function requireAuth(db) {
 export function optionalAuth(db) {
   return function optionalAuthMiddleware(req, _res, next) {
     const token = req.cookies?.[COOKIE_NAME];
-    const userId = token ? verifyToken(token) : null;
+    const userId = token ? verifyToken(token, db) : null;
     if (userId) {
       const user = users.findUserById(db, userId);
       if (user) {
@@ -73,8 +74,8 @@ export function loadOwnedRun(db, paramName = 'runId') {
     if (typeof runId !== 'string' || runId.length === 0 || runId.length > 64) {
       return res.status(400).json({ error: 'invalid_run_id', message: 'Invalid run id.' });
     }
-    const run = db.prepare('SELECT * FROM runs WHERE id = ? AND user_id = ?').get(runId, req.userId);
-    if (!run) {
+    const run = getRun(db, req.userId, runId);
+    if (!run || !canReadRun(db, req.userId, runId)) {
       // 404 rather than 403: a user should not be able to probe whether another
       // user's run id exists by comparing status codes.
       logger.debug({ runId, userId: req.userId }, 'owned run lookup missed');

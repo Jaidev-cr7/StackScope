@@ -133,7 +133,7 @@ export async function request(path, options = {}) {
     });
     // 401 on an auth endpoint is the expected answer for "wrong password";
     // everywhere else it means the cookie died under us.
-    if (error.isUnauthorized && !anonymous && !AUTH_ENTRY_PATHS.has(path)) announceUnauthorized(error);
+    if (error.isUnauthorized && error.code !== 'unauthorized' && !anonymous && !AUTH_ENTRY_PATHS.has(path)) announceUnauthorized(error);
     throw error;
   }
 

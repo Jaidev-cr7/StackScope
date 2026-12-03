@@ -11,8 +11,8 @@ import { getDb } from '../db/index.js';
 import * as users from '../db/repos/users.js';
 import * as audit from '../db/repos/audit.js';
 import { hashPassword, verifyPassword, DUMMY_HASH } from './passwords.js';
-import { signToken, setSessionCookie, clearSessionCookie } from './tokens.js';
-import { requireAuth } from './middleware.js';
+import { COOKIE_NAME, revokeToken, signToken, setSessionCookie, clearSessionCookie } from './tokens.js';
+import { optionalAuth, requireAuth } from './middleware.js';
 import { asyncHandler } from '../http/asyncHandler.js';
 import { logger } from '../logger.js';
 
@@ -148,7 +148,8 @@ export function authRoutes({ db = getDb(), limiters = createAuthLimiters() } = {
     return res.json({ user });
   }));
 
-  router.post('/logout', (req, res) => {
+  router.post('/logout', optionalAuth(db), (req, res) => {
+    if (req.userId) revokeToken(db, req.cookies?.[COOKIE_NAME]);
     if (req.userId) {
       audit.record(db, { userId: req.userId, action: audit.AUDIT_ACTIONS.USER_LOGOUT });
     }

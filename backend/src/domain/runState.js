@@ -23,7 +23,7 @@ export const RUN_STATES = Object.freeze([
   'CANCELLED',
 ]);
 
-export const TERMINAL_STATES = Object.freeze(['COMPLETED', 'FAILED', 'CANCELLED']);
+export const TERMINAL_STATES = Object.freeze(['COMPLETED', 'FAILED', 'CANCELLED', 'TRACKING_EXPIRED']);
 
 const TRANSITIONS = {
   CREATED: ['QUEUED', 'FAILED', 'CANCELLED'],
@@ -34,10 +34,17 @@ const TRANSITIONS = {
   VALIDATING: ['COMPLETED', 'FAILED', 'CANCELLED', 'QUEUED'],
   // A tracked GitHub workflow starts life in TRACKING and may fail the import
   // before it ever reaches QUEUED.
-  TRACKING: ['FETCHING_SOURCE', 'TRACKING_EXPIRED', 'FAILED', 'CANCELLED'],
+  // A tracked run goes back on the queue when the workflow it is watching
+  // finishes: it then has logs, and it is investigated like any other run.
+  TRACKING: ['QUEUED', 'COMPLETED', 'FETCHING_SOURCE', 'TRACKING_EXPIRED', 'FAILED', 'CANCELLED'],
   TRACKING_EXPIRED: ['QUEUED', 'FAILED', 'CANCELLED'],
   COMPLETED: [],
-  FAILED: [],
+  // A failed run is queueable again. The retry path is the same one the
+  // other states use: the worker retries the job, and the run has to be
+  // able to go back on the queue for that to work. Without this edge the
+  // retry throws ILLEGAL_TRANSITION on its first transition, the job fails,
+  // and the run stays FAILED with no explanation of what happened.
+  FAILED: ['QUEUED', 'CANCELLED'],
   CANCELLED: [],
 };
 

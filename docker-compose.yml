@@ -32,6 +32,8 @@ services:
       DATABASE_PATH: /var/lib/ci-investigator/app.db
       SANDBOX_ROOT: /var/lib/ci-investigator/sandbox
       LLM_CACHE_DIR: /var/lib/ci-investigator/llm-cache
+      # Execution uses a backend on the same host as its sandbox daemon.
+      ALLOW_REPO_EXECUTION: "false"
       # The frontend's nginx is the only way into the backend - the backend's
       # port is not published to the host - so exactly one proxy hop is in
       # front of the application, and nginx overwrites X-Forwarded-For.
@@ -40,21 +42,6 @@ services:
       # The database, the sandbox and the recording cache. This is the
       # application's state, so it has to survive a restart.
       - ci-investigator-state:/var/lib/ci-investigator
-      # The executor runs a checkout's own test command in a container, which
-      # needs the Docker socket.
-      #
-      # This is a real trade-off, and it is worth being explicit about: the
-      # socket gives the container the same privileges as the host, so a
-      # container escape is a host compromise. It is granted here because the
-      # alternative - the local sandbox - contains the paths a checkout can
-      # reach but not the process it can start. On a host where that matters,
-      # run the verification step on a separate machine with its own socket
-      # and leave this one off.
-      - /var/run/docker.sock:/var/run/docker.sock
-    # The socket's group id, so the unprivileged user can use it. Set
-    # DOCKER_GID to the output of: stat -c '%g' /var/run/docker.sock
-    group_add:
-      - "${DOCKER_GID:-999}"
     restart: unless-stopped
     healthcheck:
       test:
@@ -72,7 +59,7 @@ services:
       context: .
       dockerfile: frontend/Dockerfile
     ports:
-      - "${FRONTEND_PORT:-8080}:80"
+      - "${FRONTEND_BIND:-127.0.0.1}:${FRONTEND_PORT:-8080}:80"
     depends_on:
       backend:
         condition: service_healthy

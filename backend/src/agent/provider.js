@@ -20,14 +20,39 @@
 //      number of calls and the number of steps are capped, and every path it
 //      asks for is resolved inside the checkout. A model that asks for
 //      `/etc/passwd` gets an error, not a file.
-import { createHash } from 'node:crypto';
-import { mkdir, readFile, writeFile, readdir } from 'node:fs/promises';
+import { createHash, randomUUID } from 'node:crypto';
+import { mkdir, readFile, writeFile, readdir, rename, rm } from 'node:fs/promises';
 import path from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 
 import { config, repoRoot } from '../config.js';
 import { logger } from '../logger.js';
 import { buildOfflineDiagnosis } from './offlineReasoner.js';
 import { resolveInside, PathViolationError } from '../security/paths.js';
+import { containsSecret, jsonContainsSecret, redactSecrets, registerRuntimeSecret } from '../security/redact.js';
+import {
+  buildCacheKey,
+  isUsableCacheEntry,
+  CACHE_NAMESPACE,
+  FINGERPRINT_ALGORITHM,
+  stableLogIdentity,
+} from './fingerprint.js';
+
+/**
+ * The version of the prompt this provider sends.
+ *
+ * It is part of the cache key: a recording made with a different prompt is
+ * an answer to a different question, and serving it would be wrong even
+ * though nothing else changed.
+ */
+export const PROMPT_VERSION = 'prompt-v1';
+
+/**
+ * The version of the tool schema the model is offered.
+ *
+ * Same reasoning as the prompt version: different tools, different answer.
+ */
+export const TOOL_SCHEMA_VERSION = 'tools-v1';
 
 /** The tools the model may call. Nothing else is reachable. */
 export const TOOL_DECLARATIONS = Object.freeze([
@@ -86,17 +111,43 @@ export function emptyDiagnosis() {
   };
 }
 
-/** A stable key for a request: the same input must map to the same record. */
-export function requestKey({ model, sourceRef, logText, files }) {
-  const hash = createHash('sha256');
-  hash.update(String(model ?? ''));
-  hash.update(' ');
-  hash.update(String(sourceRef ?? ''));
-  hash.update(' ');
-  hash.update(String(logText ?? ''));
-  hash.update(' ');
-  for (const file of [...(files ?? [])].sort()) hash.update(`${file} `);
-  return hash.digest('hex').slice(0, 32);
+/**
+ * The cache key for one request.
+ *
+ * Every input that can change the answer is in it: the repository's
+ * identity, the *content* of the checkout, the failure, the log, the
+ * provider, the model, the prompt version, the tool schema version and the
+ * investigation configuration.
+ *
+ * The content fingerprint is the important one. The old key hashed the list
+ * of file names, so two different repositories with the same layout shared a
+ * cache entry; this one hashes the bytes.
+ */
+export function requestKey({
+  model,
+  sourceRef,
+  repositoryIdentity = sourceRef,
+  contentFingerprint = null,
+  failureSignature = null,
+  logText = null,
+  logIdentity = null,
+  provider = null,
+  promptVersion = PROMPT_VERSION,
+  toolSchemaVersion = TOOL_SCHEMA_VERSION,
+  investigationConfig = null,
+} = {}) {
+  if (!repositoryIdentity || !contentFingerprint) return null;
+  return buildCacheKey({
+    repositoryIdentity,
+    contentFingerprint,
+    failureSignature,
+    logIdentity: logIdentity ?? (logText == null ? null : createHash('sha256').update(String(logText)).digest('hex')),
+    provider,
+    model: model ?? null,
+    promptVersion,
+    toolSchemaVersion,
+    investigationConfig,
+  });
 }
 
 /**
@@ -125,7 +176,11 @@ export function createToolExecutor({ checkoutRoot, readFile, listFiles, searchFi
     resolveInside(checkoutRoot, relative);
     const text = await readFile(relative);
     if (text === null || text === undefined) return null;
-    return text.length > 20_000 ? `${text.slice(0, 20_000)}\n… [truncated]` : text;
+    // What goes to the model is scrubbed. A checkout can contain a
+    // credential, and a credential sent to a model provider has left the
+    // machine.
+    const scrubbed = redactSecrets(text);
+    return scrubbed.length > 20_000 ? `${scrubbed.slice(0, 20_000)}\n… [truncated]` : scrubbed;
   }
 
   return {
@@ -201,52 +256,108 @@ export function createOfflineProvider() {
  * reasoner. A missing recording is not an error: it means "this input has
  * never been answered by a model", and the app still works.
  */
-export function createReplayProvider({ cacheDir = config.llm.cacheDir, fallback } = {}) {
+function investigationCacheKey(request, model, { fallbackModel, reasoningLevel } = {}) {
+  return requestKey({
+    ...request,
+    model,
+    provider: 'gemini',
+    investigationConfig: {
+      fallbackModel: fallbackModel ?? config.llm.fallbackModel,
+      reasoningLevel: reasoningLevel ?? config.llm.reasoningLevel,
+      maxSteps: MAX_STEPS,
+      maxToolCalls: MAX_TOOL_CALLS,
+      category: request.analysis?.category ?? null,
+      options: request.investigationConfig ?? null,
+    },
+  });
+}
+
+/** The curated fixture transcript has volatile process timings and Node internals. */
+export function fixtureRecordingKey(request) {
+  const transcript = String(request.logText ?? '')
+    .replace(/^\s*at .+\(node:internal\/[^\n]+\n/gm, '')
+    .replace(/(?:ℹ|#) duration_ms \[?\d+(?:\.\d+)?\]?/g, 'duration_ms');
+  return investigationCacheKey({
+    ...request,
+    repositoryIdentity: `fixtures/${request.sourceRef}`,
+    failureSignature: request.failureSignature ?? request.analysis?.signature ?? null,
+    logIdentity: stableLogIdentity(transcript),
+    investigationConfig: { reference: true, options: request.investigationConfig ?? null },
+  }, request.model ?? config.llm.model);
+}
+
+export function createReplayProvider({
+  cacheDir = config.llm.cacheDir, fallback, fallbackModel, reasoningLevel,
+} = {}) {
   const offline = fallback ?? createOfflineProvider();
-  const directories = [cacheDir, path.join(repoRoot, 'fixtures', 'recordings')];
+  const runtimeDirectory = cacheDir;
+  const fixtureDirectory = path.join(repoRoot, 'fixtures', 'recordings');
+
+  /** Read every JSON record in a directory. */
+  async function readRecords(directory) {
+    let entries = [];
+    try {
+      entries = await readdir(directory);
+    } catch {
+      return [];
+    }
+    const records = [];
+    for (const entry of entries) {
+      if (!entry.endsWith('.json')) continue;
+      try {
+        const record = JSON.parse(await readFile(path.join(directory, entry), 'utf8'));
+        if (record) records.push(record);
+      } catch {
+        // A corrupt record is skipped, not fatal: the cache is an
+        // optimisation, not a source of truth.
+      }
+    }
+    return records;
+  }
 
   return {
     id: 'replay',
     live: false,
 
-    async findRecording({ sourceRef, logHash }) {
-      let best = null;
-      for (const directory of directories) {
-        let entries = [];
-        try {
-          entries = await readdir(directory);
-        } catch {
-          continue;
-        }
-        for (const entry of entries) {
-          if (!entry.endsWith('.json')) continue;
-          let record;
-          try {
-            record = JSON.parse(await readFile(path.join(directory, entry), 'utf8'));
-          } catch {
-            continue;
-          }
-          if (!record || record.sourceRef !== sourceRef) continue;
-          if (!record.response) continue;
-          // An exact log match wins; otherwise the recording is still the best
-          // answer available, and the mismatch is reported.
-          if (record.logHash && logHash && record.logHash === logHash) return record;
-          if (!best) best = record;
-        }
+    /**
+     * Find a recording for this request.
+     *
+     * Two directories are searched, for two different reasons.
+     *
+     * The runtime cache holds the answers this installation produced. They
+     * are matched on the *complete* cache key, so a different model, prompt,
+     * tool schema, repository content or failure never reuses one.
+     *
+     * The shipped recordings are a curated corpus of reference answers for
+     * the fixtures. They are matched on the repository's content
+     * fingerprint plus the normalized transcript, model and investigation
+     * inputs used for the reference.
+     *
+     * In both directories an entry written by an older algorithm is
+     * rejected: it was computed over a different thing.
+     */
+    async findRecording({ sourceRef, cacheKey = null, fixtureKey = null, contentFingerprint = null }) {
+      if (!contentFingerprint) return null;
+      if (/^[0-9a-f]{64}$/.test(cacheKey ?? '')) {
+        const exact = await readFile(path.join(runtimeDirectory, `${cacheKey}.json`), 'utf8')
+          .then(JSON.parse).catch(() => null);
+        if (isUsableCacheEntry(exact, { cacheKey, contentFingerprint })) return exact;
       }
-      return best;
+
+      const fixtures = fixtureKey ? await readRecords(fixtureDirectory) : [];
+      const reference = fixtures.find(
+        (record) =>
+          record.sourceRef === sourceRef &&
+          isUsableCacheEntry(record, { cacheKey: fixtureKey, contentFingerprint }),
+      );
+      return reference ?? null;
     },
 
     async diagnose(request) {
-      const logHash = hashText(request.logText);
-      const record = await this.findRecording({ sourceRef: request.sourceRef, logHash });
+      const cacheKey = investigationCacheKey(request, request.model ?? config.llm.model, { fallbackModel, reasoningLevel });
+      const fixtureKey = request.fixture ? fixtureRecordingKey(request) : null;
+      const record = await this.findRecording({ ...request, cacheKey, fixtureKey });
       if (record?.response) {
-        if (record.logHash && logHash && record.logHash !== logHash) {
-          logger.warn(
-            { sourceRef: request.sourceRef },
-            'replaying a recording made for a different log',
-          );
-        }
         logger.info({ sourceRef: request.sourceRef }, 'replaying a recorded model response');
         return { ...emptyDiagnosis(), ...record.response, producedBy: 'model (replayed)' };
       }
@@ -268,25 +379,58 @@ export function createReplayProvider({ cacheDir = config.llm.cacheDir, fallback 
  * A failure to write is never fatal: the answer was produced, and losing the
  * recording only costs the next run a call.
  */
-export async function recordResponse({ cacheDir = config.llm.cacheDir, sourceRef, logText, model, response }) {
-  if (!sourceRef || !response) return null;
+export async function recordResponse({
+  cacheDir = config.llm.cacheDir,
+  sourceRef,
+  logText,
+  model,
+  response,
+  cacheKey = null,
+  contentFingerprint = null,
+  failureSignature = null,
+  logIdentity = null,
+  provider = 'gemini',
+}) {
+  if (!sourceRef || !response || !/^[0-9a-f]{64}$/.test(cacheKey ?? '') || !contentFingerprint) return null;
+  let temporaryPath;
   try {
     await mkdir(cacheDir, { recursive: true, mode: 0o700 });
     const record = {
       _note:
         'A recorded model response, captured from the live provider. The replay provider serves it so the same input can be answered without a network call.',
-      sourceRef,
+      namespace: CACHE_NAMESPACE,
+      algorithmVersion: FINGERPRINT_ALGORITHM,
+      sourceRef: redactSecrets(sourceRef),
       model: model ?? null,
+      provider,
+      contentFingerprint,
+      failureSignature: redactSecrets(failureSignature),
+      logIdentity: logIdentity ?? hashText(logText),
+      cacheKey,
       logHash: hashText(logText),
-      response,
+      response: {
+        ...response,
+        summary: redactSecrets(response.summary),
+        rootCause: redactSecrets(response.rootCause),
+        suggestedFix: redactSecrets(response.suggestedFix),
+        category: redactSecrets(response.category),
+        patch: containsSecret(response.patch) ? null : response.patch,
+        citations: (response.citations ?? []).filter((citation) =>
+          !containsSecret(citation.file) && !containsSecret(citation.quote),
+        ).map((citation) => ({ ...citation, note: redactSecrets(citation.note) })),
+      },
     };
-    const name = `${sourceRef.replace(/[^A-Za-z0-9._-]/g, '_')}-${hashText(logText)}.json`;
-    await writeFile(path.join(cacheDir, name), JSON.stringify(record, null, 2), 'utf8');
+    const name = `${cacheKey}.json`;
+    temporaryPath = path.join(cacheDir, `.${randomUUID()}.tmp`);
+    await writeFile(temporaryPath, JSON.stringify(record, null, 2), { mode: 0o600, flag: 'wx' });
+    await rename(temporaryPath, path.join(cacheDir, name));
     logger.info({ sourceRef }, 'recorded the model response');
     return name;
   } catch (error) {
     logger.warn({ err: error, sourceRef }, 'could not record the model response');
     return null;
+  } finally {
+    if (temporaryPath) await rm(temporaryPath, { force: true }).catch(() => {});
   }
 }
 
@@ -295,11 +439,20 @@ export function hashText(text) {
 }
 
 /** Statuses that are worth retrying: the provider is busy, not broken. */
+const MODEL_REQUEST_TIMEOUT_MS = 45_000;
+const INVESTIGATION_TIMEOUT_MS = 180_000;
 const TRANSIENT_STATUSES = new Set([408, 429, 500, 502, 503, 504]);
 
 function isTransient(error) {
   const status = error?.status ?? error?.code ?? error?.response?.status;
   return typeof status === 'number' && TRANSIENT_STATUSES.has(status);
+}
+
+function isTransportUnavailable(error) {
+  return error?.status === 408 || ['TimeoutError', 'AbortError'].includes(error?.name) ||
+    ['ETIMEDOUT', 'ECONNRESET', 'ECONNREFUSED', 'EAI_AGAIN', 'ENETUNREACH',
+      'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_HEADERS_TIMEOUT', 'UND_ERR_BODY_TIMEOUT', 'UND_ERR_SOCKET',
+    ].includes(error?.cause?.code ?? error?.code);
 }
 
 /**
@@ -308,16 +461,17 @@ function isTransient(error) {
  * A busy provider is not a failed investigation, so the call is repeated with
  * a growing delay before the answer is given up on.
  */
-async function withRetry(fn, { attempts = 3, delayMs = 2000 } = {}) {
+async function withRetry(fn, { attempts = 3, delayMs = 2000, signal } = {}) {
   let lastError = null;
   for (let attempt = 1; attempt <= attempts; attempt += 1) {
+    signal?.throwIfAborted();
     try {
       return await fn();
     } catch (error) {
       lastError = error;
-      if (!isTransient(error) || attempt === attempts) break;
+      if (!isTransient(error) || isTransportUnavailable(error) || attempt === attempts) break;
       logger.warn({ attempt, status: error?.status }, 'the model call failed transiently; retrying');
-      await new Promise((resolve) => setTimeout(resolve, delayMs * attempt));
+      await delay(delayMs * attempt, undefined, { signal });
     }
   }
   throw lastError;
@@ -332,8 +486,9 @@ async function withRetry(fn, { attempts = 3, delayMs = 2000 } = {}) {
  * step budget is spent, or when the tool-call budget is spent - never earlier,
  * and never later.
  */
-export function createLiveProvider({ apiKey, model, fallbackModel, reasoningLevel, client } = {}) {
+export function createLiveProvider({ apiKey, model, fallbackModel, reasoningLevel, client, cacheDir } = {}) {
   const key = apiKey ?? config.llm.apiKey;
+  registerRuntimeSecret(key);
   const modelName = model ?? config.llm.model;
   const fallback = fallbackModel ?? config.llm.fallbackModel;
   const level = reasoningLevel ?? config.llm.reasoningLevel;
@@ -343,6 +498,9 @@ export function createLiveProvider({ apiKey, model, fallbackModel, reasoningLeve
     live: true,
 
     async diagnose(request) {
+      const budget = AbortSignal.timeout(INVESTIGATION_TIMEOUT_MS);
+      const signal = request.signal ? AbortSignal.any([request.signal, budget]) : budget;
+      signal.throwIfAborted();
       const { analysis, checkoutRoot, logText, files, readFile, listFiles, searchFiles } = request;
       const executor = createToolExecutor({ checkoutRoot, readFile, listFiles, searchFiles });
 
@@ -374,20 +532,22 @@ export function createLiveProvider({ apiKey, model, fallbackModel, reasoningLeve
               text: [
                 'The CI log:',
                 '```',
-                String(logText ?? '').slice(0, 40_000),
+                redactSecrets(logText ?? '').slice(0, 40_000),
                 '```',
                 '',
                 `The repository has ${files.length} files. Use list_files and read_file to inspect them.`,
-                `The failure was classified as ${analysis?.category ?? 'unknown'} with signature ${analysis?.signature ?? 'unknown'}.`,
+                `The failure was classified as ${analysis?.category ?? 'unknown'} with signature ${redactSecrets(analysis?.signature ?? 'unknown').slice(0, 512)}.`,
                 '',
                 'The files in the repository are:',
-                files.slice(0, 300).join('\n'),
+                files.slice(0, 300).map((file) => redactSecrets(file)).join('\n'),
               ].join('\n'),
             },
           ],
         },
       ];
 
+      let respondingModel = modelName;
+      let mayRecord = true;
       let step = 0;
       let toolCalls = 0;
 
@@ -398,6 +558,8 @@ export function createLiveProvider({ apiKey, model, fallbackModel, reasoningLeve
             model,
             contents,
             config: {
+              abortSignal: signal,
+              httpOptions: { timeout: MODEL_REQUEST_TIMEOUT_MS, retryOptions: { attempts: 1 } },
               systemInstruction,
               tools: [{ functionDeclarations: TOOL_DECLARATIONS }],
               // The reasoning budget is a configuration setting, not a
@@ -413,13 +575,19 @@ export function createLiveProvider({ apiKey, model, fallbackModel, reasoningLeve
 
         let response;
         try {
-          response = await withRetry(() => call(modelName));
+          response = await withRetry(() => call(respondingModel), { signal });
         } catch (error) {
-          // The primary model is exhausted or unavailable: the fallback model
-          // is tried once, and only then is the investigation failed.
-          if (!fallback || !isTransient(error)) throw error;
+          signal.throwIfAborted();
+          if (!fallback || respondingModel === fallback || !(isTransient(error) || isTransportUnavailable(error))) throw error;
           logger.warn({ err: error }, 'the primary model is unavailable; trying the fallback model');
-          response = await withRetry(() => call(fallback), { attempts: 1 });
+
+          // Start the fallback with the original prompt. Tool turns can
+          // contain model-specific signatures, and a fallback started
+          // midway through an investigation has a reduced tool budget.
+          mayRecord = contents.length === 1;
+          contents.splice(1);
+          respondingModel = fallback;
+          response = await withRetry(() => call(respondingModel), { attempts: 1, signal });
         }
 
         // The model's turn is echoed back verbatim. The parts carry the
@@ -437,10 +605,18 @@ export function createLiveProvider({ apiKey, model, fallbackModel, reasoningLeve
           // The answer is recorded so the next run of the same input can be
           // answered without a network call.
           await recordResponse({
+            cacheDir,
             sourceRef: request.sourceRef,
             logText: request.logText,
-            model: modelName,
+            model: respondingModel,
             response: answer,
+            cacheKey: mayRecord && investigationCacheKey(request, respondingModel, {
+              fallbackModel: fallback, reasoningLevel: level,
+            }),
+            contentFingerprint: request.contentFingerprint ?? null,
+            failureSignature: request.failureSignature ?? null,
+            logIdentity: request.logIdentity ?? null,
+            provider: `gemini:${respondingModel}`,
           });
           return answer;
         }
@@ -459,6 +635,10 @@ export function createLiveProvider({ apiKey, model, fallbackModel, reasoningLeve
           answered.push({ call, output });
         }
 
+        if (jsonContainsSecret(callParts.length ? callParts : calls) ||
+            jsonContainsSecret(answered)) {
+          return { ...emptyDiagnosis(), summary: 'The model tool exchange contained sensitive data.' };
+        }
         contents.push({
           role: 'model',
           parts: callParts.length

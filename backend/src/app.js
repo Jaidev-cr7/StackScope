@@ -22,19 +22,23 @@ import cookieParser from 'cookie-parser';
 import pinoHttp from 'pino-http';
 import rateLimit from 'express-rate-limit';
 
-import { config, llmAvailability, githubAvailability } from './config.js';
+import { redactJson, redactSecrets } from './security/redact.js';
+import { config, githubRegistry, llmAvailability, githubAvailability } from './config.js';
 import { logger } from './logger.js';
 import { getDb } from './db/index.js';
 import { authRoutes } from './auth/routes.js';
 import { runRoutes } from './routes/runs.js';
+import { repositoryRoutes } from './routes/repositories.js';
+import { githubWebhookRoutes } from './routes/githubWebhook.js';
 import { ApiError } from './http/errors.js';
 
 /**
  * @param {object} [options]
  * @param {import('better-sqlite3').Database} [options.db]
+ * @param {object} [options.githubClient]  an injectable GitHub client
  * @returns {import('express').Express}
  */
-export function createApp({ db = getDb(), limiters } = {}) {
+export function createApp({ db = getDb(), limiters, githubClient = null, webhookSecret } = {}) {
   const app = express();
 
   // Behind a reverse proxy the client IP arrives in X-Forwarded-For; without
@@ -77,7 +81,6 @@ export function createApp({ db = getDb(), limiters } = {}) {
     }),
   );
 
-  app.use(express.json({ limit: '256kb' }));
   app.use(cookieParser());
   app.use(pinoHttp({ logger }));
 
@@ -94,6 +97,13 @@ export function createApp({ db = getDb(), limiters } = {}) {
     }),
   );
 
+  app.use('/api/webhooks/github', githubWebhookRoutes({
+    db,
+    secret: webhookSecret,
+    enabled: config.github.mode === 'live' || Boolean(githubClient),
+  }));
+  app.use(express.json({ limit: '256kb' }));
+
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true, service: 'ci-investigator-backend', time: new Date().toISOString() });
   });
@@ -103,7 +113,7 @@ export function createApp({ db = getDb(), limiters } = {}) {
   app.get('/api/system', (_req, res) => {
     res.json({
       llm: llmAvailability(),
-      github: githubAvailability(),
+      github: { ...githubAvailability(), webUrls: githubRegistry.instances.map((instance) => instance.webUrl) },
       execution: {
         allowed: config.execution.allowed,
         reason: config.execution.allowed
@@ -114,7 +124,8 @@ export function createApp({ db = getDb(), limiters } = {}) {
   });
 
   app.use('/api/auth', authRoutes({ db, limiters }));
-  app.use('/api/runs', runRoutes({ db }));
+  app.use('/api/runs', runRoutes({ db, client: githubClient }));
+  app.use('/api/repositories', repositoryRoutes({ db, client: githubClient }));
 
   // Unknown API path: JSON, not Express's default HTML.
   app.use('/api', (_req, res) => {
@@ -131,13 +142,16 @@ export function createApp({ db = getDb(), limiters } = {}) {
   // eslint-disable-next-line no-unused-vars
   app.use((err, req, res, _next) => {
     if (err instanceof ApiError) {
-      return res.status(err.status).json({ error: err.code, message: err.message, issues: err.issues ?? null });
+      return res.status(err.status).json({ error: err.code, message: redactSecrets(err.message), issues: redactJson(err.issues ?? null) });
     }
     if (err?.type === 'entity.parse.failed') {
       return res.status(400).json({ error: 'invalid_json', message: 'The request body was not valid JSON.' });
     }
     if (err?.type === 'entity.too.large') {
       return res.status(413).json({ error: 'payload_too_large', message: 'The request body was too large.' });
+    }
+    if (err?.type === 'encoding.unsupported' || err?.type === 'charset.unsupported') {
+      return res.status(415).json({ error: 'unsupported_encoding', message: 'The request encoding is unsupported.' });
     }
 
     req.log?.error({ err }, 'unhandled error');

@@ -27,7 +27,11 @@ WORKDIR /app
 COPY backend/package.json backend/package-lock.json ./backend/
 RUN npm --prefix backend ci
 
-COPY backend ./backend
+COPY backend/src ./backend/src
+COPY package.json ./package.json
+COPY fixtures ./fixtures
+RUN node fixtures/scripts/seed.js \
+    && node fixtures/scripts/capture.js
 
 # --- runtime ---------------------------------------------------------------
 FROM node:22-bookworm-slim AS runtime
@@ -52,6 +56,8 @@ COPY backend/package.json backend/package-lock.json ./backend/
 # compiled against this same base image and the runtime needs no toolchain.
 COPY --from=build /app/backend/node_modules ./backend/node_modules
 COPY --from=build /app/backend/src ./backend/src
+COPY --from=build /app/package.json ./package.json
+COPY --from=build /app/fixtures ./fixtures
 
 # The state directory: the database, the sandbox and the recording cache. It
 # is a volume in the compose file, and it belongs to the unprivileged user the
