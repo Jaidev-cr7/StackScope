@@ -26,8 +26,12 @@ services:
       # These override whatever the env file says, because the compose file
       # knows things the env file cannot: this is a container, and it is
       # behind the frontend's port.
+      # NODE_ENV=production enforces Secure session cookies. Terminate TLS in
+      # front of the frontend service in production (or access via localhost,
+      # which browsers treat as a potentially trustworthy origin).
       NODE_ENV: production
       PORT: 4000
+      HOST: 0.0.0.0
       FRONTEND_ORIGIN: ${FRONTEND_ORIGIN:-http://localhost:8080}
       DATABASE_PATH: /var/lib/ci-investigator/app.db
       SANDBOX_ROOT: /var/lib/ci-investigator/sandbox
@@ -42,6 +46,10 @@ services:
       # The database, the sandbox and the recording cache. This is the
       # application's state, so it has to survive a restart.
       - ci-investigator-state:/var/lib/ci-investigator
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     restart: unless-stopped
     healthcheck:
       test:
@@ -59,7 +67,11 @@ services:
       context: .
       dockerfile: frontend/Dockerfile
     ports:
-      - "${FRONTEND_BIND:-127.0.0.1}:${FRONTEND_PORT:-8080}:80"
+      - "${FRONTEND_BIND:-127.0.0.1}:${FRONTEND_PORT:-8080}:8080"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     depends_on:
       backend:
         condition: service_healthy

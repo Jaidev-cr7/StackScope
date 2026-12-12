@@ -38,14 +38,23 @@ function signalGroup(signal) {
   }
 }
 
+const onParentSignal = (signal) => {
+  child.kill(signal);
+  setTimeout(() => child.kill('SIGKILL'), 31_000).unref();
+};
+
 child.on('exit', (code) => {
   process.exitCode = code ?? 1;
+  // Detach our own signal handlers before signaling any stray child processes
+  // in the group, and unref the SIGKILL fallback so this wrapper exits cleanly
+  // with the child's exit code instead of SIGKILLing itself.
+  for (const signal of ['SIGINT', 'SIGTERM']) {
+    process.off(signal, onParentSignal);
+  }
+  process.on('SIGTERM', () => {});
   signalGroup('SIGTERM');
-  setTimeout(() => signalGroup('SIGKILL'), 1000);
+  setTimeout(() => signalGroup('SIGKILL'), 1000).unref();
 });
 for (const signal of ['SIGINT', 'SIGTERM']) {
-  process.on(signal, () => {
-    child.kill(signal);
-    setTimeout(() => child.kill('SIGKILL'), 31_000).unref();
-  });
+  process.on(signal, onParentSignal);
 }

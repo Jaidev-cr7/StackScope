@@ -25,7 +25,7 @@ WORKDIR /app
 # The dependency manifests are copied first so the install layer is cached
 # until they change.
 COPY backend/package.json backend/package-lock.json ./backend/
-RUN npm --prefix backend ci
+RUN npm --prefix backend ci --omit=dev
 
 COPY backend/src ./backend/src
 COPY package.json ./package.json

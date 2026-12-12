@@ -57,7 +57,7 @@ async function main() {
 # half of that decision and the per-run consent in the UI is the second.
 `;
 
-    await writeFile(backendEnv, contents, 'utf8');
+    await writeFile(backendEnv, contents, { encoding: 'utf8', mode: 0o600 });
     console.log('wrote backend/.env with a fresh JWT_SECRET');
     console.log('  ALLOW_REPO_EXECUTION=true (local development only)');
   }
