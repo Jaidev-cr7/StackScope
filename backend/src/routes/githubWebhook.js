@@ -69,6 +69,9 @@ export function githubWebhookRoutes({
 
     db.transaction(() => {
       const now = nowIso();
+      // Prune webhook delivery IDs older than 7 days to keep replay table bounded.
+      const cutoff = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString();
+      db.prepare('DELETE FROM webhook_deliveries WHERE received_at < ?').run(cutoff);
       const inserted = db.prepare(
         'INSERT OR IGNORE INTO webhook_deliveries (instance_scope, delivery_id, event, action, received_at) VALUES (?, ?, ?, ?, ?)',
       ).run(scope, delivery.toLowerCase(), 'workflow_run', 'completed', now);

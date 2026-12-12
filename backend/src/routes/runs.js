@@ -40,8 +40,10 @@ import { githubErrorStatus, requireRepositoryAccess } from './repositories.js';
 import { config, githubRegistry } from '../config.js';
 import { ApiError } from '../http/errors.js';
 import { asyncHandler } from '../http/asyncHandler.js';
+import { isTerminal } from '../domain/runState.js';
 import { TRACK_MAX_ATTEMPTS } from '../tracking/workflow.js';
 import { redactJson, redactSecrets } from '../security/redact.js';
+import { capForStorage } from '../worker.js';
 
 /**
  * Resolve a repository link and import the run the user picked.
@@ -240,12 +242,18 @@ const listQuerySchema = z.object({
   sort: z.enum(['created_at', 'updated_at', 'state']).default('created_at'),
 });
 
-/** How often the stream asks the database for new events. */
+/** How often the stream asks the database for new events as a fallback. */
 const POLL_INTERVAL_MS = 700;
 const HEARTBEAT_MS = 15_000;
+const DEFAULT_MAX_SSE_PER_USER = 10;
+const DEFAULT_MAX_SSE_GLOBAL = 200;
 
-export function runRoutes({ db = getDb(), client = null } = {}) {
+export function runRoutes({ db = getDb(), client = null, sseLimits = {} } = {}) {
   const router = Router();
+  const maxPerUser = sseLimits.perUser ?? DEFAULT_MAX_SSE_PER_USER;
+  const maxGlobal = sseLimits.global ?? DEFAULT_MAX_SSE_GLOBAL;
+  const activeStreamsByUser = new Map();
+  let activeStreamsTotal = 0;
 
   router.use(requireAuth(db));
 
@@ -276,11 +284,25 @@ export function runRoutes({ db = getDb(), client = null } = {}) {
       }
 
       // --- the source ------------------------------------------------------------
+      const activeCount = db
+        .prepare(
+          `SELECT COUNT(*) AS count FROM runs
+           WHERE user_id = ? AND state NOT IN ('COMPLETED', 'FAILED', 'CANCELLED', 'TRACKING_EXPIRED')`,
+        )
+        .get(req.userId)?.count ?? 0;
+      if (activeCount >= config.quotas.maxActiveRunsPerUser) {
+        return res.status(429).json({
+          error: 'quota_exceeded',
+          message: `You already have ${activeCount} active investigations. Wait for one to finish before starting another.`,
+        });
+      }
+
       // A fixture is local; a GitHub run has to be fetched. The fetch happens
       // here rather than in the worker so that a failure to import is
       // reported to the person who asked for it, instead of a run that fails
       // silently in the background.
       let run;
+      let fixture = null;
       let jobPayload = {};
       let imported;
       let repositoryId = null;
@@ -323,26 +345,26 @@ export function runRoutes({ db = getDb(), client = null } = {}) {
               instanceId: trackedRun.instanceId,
             };
       } else {
-        const fixture = await findFixture(parsed.data.fixtureId);
+        fixture = await findFixture(parsed.data.fixtureId);
         if (!fixture) {
           throw ApiError.badRequest('unknown_fixture', 'That fixture does not exist.');
         }
-
-        run = runs.createRun(db, {
-          userId: req.userId,
-          sourceType: 'fixture',
-          sourceRef: fixture.id,
-          repository: `fixtures/${fixture.id}`,
-          workflowName: 'fixture tests',
-          state: 'CREATED',
-          allowExecution: parsed.data.allowExecution,
-        });
-
         jobPayload = { fixtureId: fixture.id };
       }
 
       try {
       run = db.transaction(() => {
+            if (!run && fixture) {
+              run = runs.createRun(db, {
+                userId: req.userId,
+                sourceType: 'fixture',
+                sourceRef: fixture.id,
+                repository: `fixtures/${fixture.id}`,
+                workflowName: 'fixture tests',
+                state: 'CREATED',
+                allowExecution: parsed.data.allowExecution,
+              });
+            }
             if (!run && trackedRun) {
               if (findExistingRunForImport(db, req.userId, {
                 ...trackedRun, jobId: trackedRun.jobId,
@@ -415,7 +437,7 @@ export function runRoutes({ db = getDb(), client = null } = {}) {
                 // party's pipeline and routinely contains something that looks like
                 // a credential, and this copy is read back by the API and sent to
                 // the model provider.
-                detail: redactSecrets(imported.logText),
+                detail: capForStorage(redactSecrets(imported.logText)),
               });
 
             }
@@ -565,6 +587,18 @@ export function runRoutes({ db = getDb(), client = null } = {}) {
    */
   router.get('/:runId/stream', loadOwnedRun(db), (req, res) => {
     const runId = req.run.id;
+    const userId = req.userId;
+
+    const currentUserStreams = activeStreamsByUser.get(userId) ?? 0;
+    if (currentUserStreams >= maxPerUser || activeStreamsTotal >= maxGlobal) {
+      return res.status(429).json({
+        error: 'too_many_streams',
+        message: 'Too many active event streams. Close an existing tab or wait for a run to finish.',
+      });
+    }
+
+    activeStreamsTotal += 1;
+    activeStreamsByUser.set(userId, currentUserStreams + 1);
 
     res.status(200);
     res.setHeader('Content-Type', 'text/event-stream');
@@ -579,39 +613,91 @@ export function runRoutes({ db = getDb(), client = null } = {}) {
       10,
     );
     let lastSeq = Number.isFinite(requestedId) && requestedId > 0 ? requestedId : 0;
+    let closed = false;
+    let poll = null;
+    let heartbeat = null;
+    let unsubscribe = null;
+
+    const cleanup = () => {
+      if (closed) return;
+      closed = true;
+      if (poll) clearInterval(poll);
+      if (heartbeat) clearInterval(heartbeat);
+      if (unsubscribe) {
+        unsubscribe();
+        unsubscribe = null;
+      }
+      activeStreamsTotal = Math.max(0, activeStreamsTotal - 1);
+      const nextCount = (activeStreamsByUser.get(userId) ?? 1) - 1;
+      if (nextCount <= 0) activeStreamsByUser.delete(userId);
+      else activeStreamsByUser.set(userId, nextCount);
+      if (!res.writableEnded && !res.destroyed) {
+        res.end();
+      }
+    };
 
     const pollStream = () => {
-      if (res.writableEnded || res.destroyed) return;
-      if (verifyToken(req.cookies?.[COOKIE_NAME], db) !== req.userId || !runs.canReadRun(db, req.userId, runId)) {
-        res.end();
+      if (closed || res.writableEnded || res.destroyed) {
+        cleanup();
+        return;
+      }
+      if (verifyToken(req.cookies?.[COOKIE_NAME], db) !== userId || !runs.canReadRun(db, userId, runId)) {
+        cleanup();
         return;
       }
       if (res.writableNeedDrain) return;
 
-      for (const row of events.listEvents(db, runId, { afterSeq: lastSeq, limit: 100 })) {
-        lastSeq = row.seq;
-        if (!res.write(events.toSseFrame(row))) break;
+      let wroteAll = true;
+      while (true) {
+        const batch = events.listEvents(db, runId, { afterSeq: lastSeq, limit: 100 });
+        if (batch.length === 0) break;
+        for (const row of batch) {
+          lastSeq = row.seq;
+          if (!res.write(events.toSseFrame(row))) {
+            wroteAll = false;
+            break;
+          }
+        }
+        if (!wroteAll || batch.length < 100) break;
+      }
+
+      if (wroteAll) {
+        const current = runs.getRun(db, userId, runId);
+        const validationActive = current && ['PENDING', 'RUNNING'].includes(current.validation);
+        if (!current || (isTerminal(current.state) && !validationActive)) {
+          cleanup();
+        }
       }
     };
 
-    const poll = setInterval(() => {
+    const safePoll = () => {
       try {
         pollStream();
       } catch (error) {
         logger.warn({ err: error, runId }, 'sse poll failed');
-        res.end();
+        cleanup();
       }
-    }, POLL_INTERVAL_MS);
+    };
 
-    const heartbeat = setInterval(() => {
-      if (!res.writableNeedDrain && !res.writableEnded) res.write(': keep-alive\n\n');
+    req.once('close', cleanup);
+    res.once('close', cleanup);
+    res.once('error', cleanup);
+
+    unsubscribe = events.subscribeRunEvents(runId, safePoll);
+
+    poll = setInterval(safePoll, POLL_INTERVAL_MS);
+    poll.unref?.();
+
+    heartbeat = setInterval(() => {
+      if (closed || res.writableEnded || res.destroyed) {
+        cleanup();
+        return;
+      }
+      if (!res.writableNeedDrain) res.write(': keep-alive\n\n');
     }, HEARTBEAT_MS);
+    heartbeat.unref?.();
 
-    res.once('close', () => {
-      clearInterval(poll);
-      clearInterval(heartbeat);
-    });
-    pollStream();
+    safePoll();
   });
 
   return router;

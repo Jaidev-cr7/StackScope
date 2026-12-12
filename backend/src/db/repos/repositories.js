@@ -39,76 +39,78 @@ export function upsertRepository(db, userId, repository) {
   const name = repository.name;
   const ts = nowIso();
 
-  const githubId = /^\d+$/.test(String(repository.id ?? '')) ? String(repository.id) : null;
-  const byIdentity = githubId ? db.prepare(
-    'SELECT * FROM repositories WHERE user_id = ? AND instance_id = ? AND github_repository_id = ?',
-  ).get(userId, instanceId, githubId) : null;
-  const byName = findRepository(db, userId, { instanceId, owner, name });
-  const existing = byIdentity ?? byName;
-  if (githubId && byName?.github_repository_id && byName.github_repository_id !== githubId) {
-    // A name can be reused. Preserve the original record and its history.
-    db.prepare('UPDATE repositories SET name = ? WHERE id = ? AND user_id = ?')
-      .run(`#archived-${byName.id}`, byName.id, userId);
-  }
-  const current = existing && (!githubId || !existing.github_repository_id || existing.github_repository_id === githubId)
-    ? existing
-    : null;
-  if (current) {
+  return db.transaction(() => {
+    const githubId = /^\d+$/.test(String(repository.id ?? '')) ? String(repository.id) : null;
+    const byIdentity = githubId ? db.prepare(
+      'SELECT * FROM repositories WHERE user_id = ? AND instance_id = ? AND github_repository_id = ?',
+    ).get(userId, instanceId, githubId) : null;
+    const byName = findRepository(db, userId, { instanceId, owner, name });
+    const existing = byIdentity ?? byName;
+    if (githubId && byName?.github_repository_id && byName.github_repository_id !== githubId) {
+      // A name can be reused. Preserve the original record and its history.
+      db.prepare('UPDATE repositories SET name = ? WHERE id = ? AND user_id = ?')
+        .run(`#archived-${byName.id}`, byName.id, userId);
+    }
+    const current = existing && (!githubId || !existing.github_repository_id || existing.github_repository_id === githubId)
+      ? existing
+      : null;
+    if (current) {
+      db.prepare(
+        `UPDATE repositories SET
+           owner = ?, name = ?, full_name = ?,
+           github_repository_id = COALESCE(?, github_repository_id),
+           trusted = CASE WHEN github_repository_id IS NULL AND ? IS NOT NULL THEN 0 ELSE trusted END,
+           default_branch = COALESCE(?, default_branch),
+           visibility = COALESCE(?, visibility),
+           html_url = COALESCE(?, html_url),
+           description = COALESCE(?, description),
+           last_commit_sha = COALESCE(?, last_commit_sha),
+           last_accessed_at = ?,
+           updated_at = ?
+         WHERE id = ? AND user_id = ?`,
+      ).run(
+        owner, name, metadata.fullName ?? `${owner}/${name}`, githubId, githubId,
+        metadata.defaultBranch ?? null,
+        repository.visibility ?? null,
+        metadata.htmlUrl ?? null,
+        metadata.description ?? null,
+        repository.lastCommitSha ?? null,
+        ts,
+        ts,
+        current.id,
+        userId,
+      );
+      return { repository: getRepository(db, userId, current.id), created: false };
+    }
+
+    const id = newId();
     db.prepare(
-      `UPDATE repositories SET
-         owner = ?, name = ?, full_name = ?,
-         github_repository_id = COALESCE(?, github_repository_id),
-         trusted = CASE WHEN github_repository_id IS NULL AND ? IS NOT NULL THEN 0 ELSE trusted END,
-         default_branch = COALESCE(?, default_branch),
-         visibility = COALESCE(?, visibility),
-         html_url = COALESCE(?, html_url),
-         description = COALESCE(?, description),
-         last_commit_sha = COALESCE(?, last_commit_sha),
-         last_accessed_at = ?,
-         updated_at = ?
-       WHERE id = ? AND user_id = ?`,
+      `INSERT INTO repositories (
+         id, user_id, instance_id, owner, name, full_name, default_branch,
+         visibility, html_url, description, trusted, execution_policy,
+         last_commit_sha, last_accessed_at, created_at, updated_at, github_repository_id
+       ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
     ).run(
-      owner, name, metadata.fullName ?? `${owner}/${name}`, githubId, githubId,
+      id,
+      userId,
+      instanceId,
+      owner,
+      name,
+      metadata.fullName ?? `${owner}/${name}`,
       metadata.defaultBranch ?? null,
       repository.visibility ?? null,
       metadata.htmlUrl ?? null,
       metadata.description ?? null,
+      0,
+      'prompt',
       repository.lastCommitSha ?? null,
       ts,
       ts,
-      current.id,
-      userId,
+      ts,
+      githubId,
     );
-    return { repository: getRepository(db, userId, current.id), created: false };
-  }
-
-  const id = newId();
-  db.prepare(
-    `INSERT INTO repositories (
-       id, user_id, instance_id, owner, name, full_name, default_branch,
-       visibility, html_url, description, trusted, execution_policy,
-       last_commit_sha, last_accessed_at, created_at, updated_at, github_repository_id
-     ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-  ).run(
-    id,
-    userId,
-    instanceId,
-    owner,
-    name,
-    metadata.fullName ?? `${owner}/${name}`,
-    metadata.defaultBranch ?? null,
-    repository.visibility ?? null,
-    metadata.htmlUrl ?? null,
-    metadata.description ?? null,
-    0,
-    'prompt',
-    repository.lastCommitSha ?? null,
-    ts,
-    ts,
-    ts,
-    githubId,
-  );
-  return { repository: getRepository(db, userId, id), created: true };
+    return { repository: getRepository(db, userId, id), created: true };
+  }).immediate();
 }
 
 /** Ownership-scoped lookup by the repository's identity. */

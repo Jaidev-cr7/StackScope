@@ -259,6 +259,17 @@ const MIGRATIONS = [
       `);
     },
   },
+  {
+    version: 9,
+    name: 'partial index for tracking webhook lookups',
+    up(db) {
+      db.exec(`
+        CREATE INDEX idx_runs_tracking_lookup
+          ON runs(github_instance_id, github_repository_id, workflow_run_id)
+          WHERE state = 'TRACKING';
+      `);
+    },
+  },
 ];
 
 export { MIGRATIONS };

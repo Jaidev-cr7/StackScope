@@ -31,7 +31,8 @@ export const TRACK_MAX_ATTEMPTS = 180;
  *
  * @returns {Promise<{ok: boolean, outcome: 'still_running'|'finished'|'expired'|'failed', error?: Error}>}
  */
-export async function trackWorkflowRun(db, { runId, userId, job = null, client = null, write = (callback) => db.transaction(callback).immediate() }) {
+export async function trackWorkflowRun(db, { runId, userId, job = null, client = null, signal = null, write = (callback) => db.transaction(callback).immediate() }) {
+  signal?.throwIfAborted();
   const run = runs.getRun(db, userId, runId);
   if (!run) {
     const error = new Error('Run not found');
@@ -66,7 +67,8 @@ export async function trackWorkflowRun(db, { runId, userId, job = null, client =
   let workflowRun;
   try {
     if (!client || github.getRepository) {
-      const repository = await github.getRepository(tracking);
+      const repository = await github.getRepository({ ...tracking, signal });
+      signal?.throwIfAborted();
       requireRepositoryAccess(userId, repository);
       if (run.github_repository_id && String(repository.id) !== run.github_repository_id) {
         throw new GitHubError('The original GitHub repository is unavailable.', { code: 'not_found' });
@@ -77,7 +79,9 @@ export async function trackWorkflowRun(db, { runId, userId, job = null, client =
       repo: tracking.repo,
       workflowRunId: tracking.workflowRunId,
       instanceId: tracking.instanceId,
+      signal,
     });
+    signal?.throwIfAborted();
     if (String(workflowRun.id) !== String(tracking.workflowRunId) ||
         (run.github_repository_id && String(workflowRun.repositoryId) !== run.github_repository_id) ||
         (tracking.runAttempt != null && workflowRun.runAttempt !== tracking.runAttempt) ||
@@ -91,6 +95,7 @@ export async function trackWorkflowRun(db, { runId, userId, job = null, client =
       return { ok: true, outcome: 'expired' };
     }
   } catch (error) {
+    if (signal?.aborted || error?.name === 'AbortError') throw error;
     if (error instanceof GitHubError && (error.code === 'not_found' || error.code === 'forbidden')) {
       write(() => transitionTo(db, {
         runId,

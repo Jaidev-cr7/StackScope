@@ -101,7 +101,7 @@ const MAX_STORED_LOG_BYTES = 256 * 1024;
  * The head has the failure's header and the tail has the summary; the middle
  * is the build output nobody reads.
  */
-function capForStorage(text) {
+export function capForStorage(text) {
   const value = String(text ?? '');
   if (value.length <= MAX_STORED_LOG_BYTES) return value;
 
@@ -249,6 +249,7 @@ export async function investigateRun(db, { runId, userId, overrides = {}, lease 
     });
   } catch (error) {
     await removeCheckouts();
+    if (signal?.aborted) throw error;
     transition(db, { runId, userId, state: 'FAILED', errorCode: 'source_unavailable', errorMessage: error.message, lease });
     record(db, { runId, userId, kind: 'source', title: 'Source could not be checked out', detail: error.message, status: 'failed', lease });
     return { ok: false, error };
@@ -289,20 +290,29 @@ export async function investigateRun(db, { runId, userId, overrides = {}, lease 
     // reports still point at the right lines of the original log.
     logText = redactSecrets(logText);
 
-    record(db, {
-      runId,
-      userId,
-      kind: 'log',
-      title: 'CI log loaded',
-      // The log is untrusted input and it can be enormous - a CI log with a
-      // verbose build is tens of megabytes. The analysis uses the whole thing;
-      // what is *stored* is capped, because a run's history is not the place
-      // to keep an unbounded amount of somebody else's output.
-      detail: capForStorage(logText),
-      eventType: 'log.ready',
-      payload: { bytes: logText.length },
-      lease,
-    });
+    if (importedLog?.detail) {
+      // Import already stored a redacted, capped log step; emit the event
+      // without duplicating the full log step in `steps`.
+      withLease(db, lease, () => {
+        events.appendEvent(db, {
+          runId,
+          userId,
+          type: 'log.ready',
+          payload: { bytes: logText.length },
+        });
+      });
+    } else {
+      record(db, {
+        runId,
+        userId,
+        kind: 'log',
+        title: 'CI log loaded',
+        detail: capForStorage(logText),
+        eventType: 'log.ready',
+        payload: { bytes: logText.length },
+        lease,
+      });
+    }
 
     // --- 3. analyse ------------------------------------------------------------
     // The log's paths point at the checkout the CI provider used. For a
@@ -422,7 +432,6 @@ export async function investigateRun(db, { runId, userId, overrides = {}, lease 
         kind: 'diagnosis',
         title: 'Diagnosis produced',
         detail: stored.rootCause,
-        eventType: 'agent.diagnosis',
         payload: { category: stored.category, evidenceSupported: stored.evidence.supported },
       });
     });
@@ -495,7 +504,6 @@ export async function investigateRun(db, { runId, userId, overrides = {}, lease 
           title: 'Tests executed in the sandbox',
           detail: verification.reason,
           status: verification.status === 'VERIFIED' ? 'ok' : 'failed',
-          eventType: 'verification.result',
           payload: {
             status: verification.status,
             reasonCode: verification.reasonCode,
@@ -628,12 +636,14 @@ function executionAllowedFor(db, userId, run) {
  *     run leaves the TRACKING state for TRACKING_EXPIRED. It never stays in
  *     TRACKING for ever.
  */
-async function runTrackingJob(db, { job, run, leaseOwner }) {
+async function runTrackingJob(db, { job, run, leaseOwner, signal }) {
+  signal?.throwIfAborted();
   const lease = { jobId: job.id, leaseOwner };
   const result = await trackWorkflowRun(db, {
-    runId: job.run_id, userId: run.user_id, job,
+    runId: job.run_id, userId: run.user_id, job, signal,
     write: (callback) => withLease(db, lease, callback),
   });
+  signal?.throwIfAborted();
   assertLeaseHeld(db, { jobId: job.id, leaseOwner });
 
   if (result.outcome === 'still_running') {
@@ -740,7 +750,7 @@ export function startWorker({ db, pollIntervalMs = 500, leaseOwner: workerLabel 
       active = new AbortController();
       try {
         if (job.kind === 'track_workflow') {
-          await runTrackingJob(db, { job, run, leaseOwner });
+          await runTrackingJob(db, { job, run, leaseOwner, signal: active.signal });
         } else {
           const result = await investigateRun(db, {
             runId: job.run_id,
@@ -755,10 +765,32 @@ export function startWorker({ db, pollIntervalMs = 500, leaseOwner: workerLabel 
           else jobsRepo.completeJob(db, job.id, { error: result.error, leaseOwner });
         }
       } catch (error) {
-        if (!active.signal.aborted) throw error;
-        const interrupted = runs.getRunInternal(db, job.run_id);
-        if (interrupted && !isTerminal(interrupted.state)) jobsRepo.releaseLease(db, job.id, leaseOwner);
-        else jobsRepo.completeJob(db, job.id, { leaseOwner, error: interrupted?.state === 'COMPLETED' ? null : error });
+        if (active.signal.aborted) {
+          const interrupted = runs.getRunInternal(db, job.run_id);
+          if (interrupted && !isTerminal(interrupted.state)) jobsRepo.releaseLease(db, job.id, leaseOwner);
+          else jobsRepo.completeJob(db, job.id, { leaseOwner, error: interrupted?.state === 'COMPLETED' ? null : error });
+        } else if (error?.code === 'LEASE_LOST') {
+          // Another worker owns the lease; do not touch the job row.
+          logger.warn({ jobId: job.id, runId: job.run_id }, 'worker lost job lease');
+        } else {
+          // Unexpected error: fail or requeue the job immediately instead of
+          // leaving it stranded in RUNNING until LEASE_MS expires.
+          const failure = jobsRepo.failJob(db, job.id, error, { leaseOwner });
+          if (failure && !failure.retried) {
+            const current = runs.getRunInternal(db, job.run_id);
+            if (current && !isTerminal(current.state)) {
+              const targetState = current.state === 'TRACKING' ? 'TRACKING_EXPIRED' : 'FAILED';
+              transition(db, {
+                runId: current.id,
+                userId: current.user_id,
+                state: targetState,
+                errorCode: 'worker_error',
+                errorMessage: error?.message ?? String(error),
+              });
+            }
+          }
+          throw error;
+        }
       } finally {
         active = null;
         clearInterval(renew);

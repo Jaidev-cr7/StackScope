@@ -201,7 +201,7 @@ export function recoverStaleJobs(db, { reason = 'interrupted by restart' } = {})
       if (!run || isTerminal(run.state) || alreadyAdvanced) {
         const succeeded = run?.state === 'COMPLETED' || (alreadyAdvanced && !isTerminal(run.state));
         completeJob(db, job.id, { error: succeeded ? null : message });
-        failed += 1;
+        if (!succeeded) failed += 1;
         continue;
       }
       if (job.attempts >= job.max_attempts) {

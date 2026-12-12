@@ -9,8 +9,17 @@
 // Sequence numbers are per run and allocated in the same transaction as the
 // insert, so two concurrent emitters cannot produce the same `seq` (the UNIQUE
 // (run_id, seq) constraint enforces it even if they try).
+import { EventEmitter } from 'node:events';
 import { nowIso, toJson, fromJson } from './helpers.js';
 import { redactSecrets } from '../../security/redact.js';
+
+const runEventBus = new EventEmitter();
+runEventBus.setMaxListeners(0);
+
+export function subscribeRunEvents(runId, listener) {
+  runEventBus.on(runId, listener);
+  return () => runEventBus.off(runId, listener);
+}
 
 export const EVENT_TYPES = Object.freeze({
   RUN_CREATED: 'run.created',
@@ -63,8 +72,11 @@ export function appendEvent(db, { runId, userId, type, payload = null }) {
     ).run(runId, userId, seq, type, toJson(sanitizePayload(payload) ?? {}), nowIso());
     return seq;
   });
-  const seq = insert();
-  return { runId, seq, type, payload: sanitizePayload(payload), createdAt: nowIso() };
+  const seq = insert.immediate();
+  const createdAt = nowIso();
+  const sanitized = sanitizePayload(payload);
+  runEventBus.emit(runId, { runId, seq, type, payload: sanitized, createdAt });
+  return { runId, seq, type, payload: sanitized, createdAt };
 }
 
 export function listEvents(db, runId, { afterSeq = 0, limit = 500 } = {}) {

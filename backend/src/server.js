@@ -21,6 +21,7 @@ import { getDb, closeDb } from './db/index.js';
 import { createApp } from './app.js';
 import { startWorker } from './worker.js';
 import { selectRuntime } from './runner/isolate.js';
+import { reclaimOrphanWorkspaces } from './sandbox/workspace.js';
 import * as jobs from './db/repos/jobs.js';
 
 /**
@@ -50,15 +51,27 @@ export async function startServer({ port = config.port, db = getDb() } = {}) {
   // error into an outage; the route handlers are all wrapped so this should
   // never fire, but the consequence of it firing is too high to leave to the
   // default.
-  process.on('unhandledRejection', (reason) => {
+  const onUnhandledRejection = (reason) => {
     logger.error({ err: reason }, 'unhandled rejection');
-  });
-  process.on('uncaughtException', (error) => {
+  };
+  const onUncaughtException = (error) => {
     logger.fatal({ err: error }, 'uncaught exception; shutting down');
     process.exit(1);
-  });
+  };
+  process.on('unhandledRejection', onUnhandledRejection);
+  process.on('uncaughtException', onUncaughtException);
 
   const app = createApp({ db });
+
+  // Reclaim any orphaned sandbox workspaces left behind by a hard crash.
+  try {
+    const reclaimed = await reclaimOrphanWorkspaces({ root: config.sandboxRoot });
+    if (reclaimed > 0) {
+      logger.info({ reclaimed }, 'reclaimed orphaned sandbox workspaces');
+    }
+  } catch (error) {
+    logger.warn({ err: error }, 'could not scan for orphaned workspaces at startup');
+  }
 
   // A job that was running when the process died belongs to nobody now. Its
   // lease has expired, so it goes back on the queue.
@@ -70,20 +83,38 @@ export async function startServer({ port = config.port, db = getDb() } = {}) {
   const worker = startWorker({ db });
   worker.start();
 
-  const server = app.listen(port, process.env.HOST, () => {
-    logger.info({ port }, 'ci-investigator backend listening');
+  const server = app.listen(port, config.host, () => {
+    logger.info({ port, host: config.host }, 'ci-investigator backend listening');
   });
 
   let stopping = false;
+  const detachListeners = () => {
+    process.off('unhandledRejection', onUnhandledRejection);
+    process.off('uncaughtException', onUncaughtException);
+    process.off('SIGINT', onSigint);
+    process.off('SIGTERM', onSigterm);
+  };
+
   const shutdown = async (signal) => {
     if (stopping) return;
     stopping = true;
+    detachListeners();
     logger.info({ signal }, 'shutting down');
-    server.close();
-    server.closeAllConnections();
+
+    // Allow in-flight HTTP requests up to 5 s to drain before forcing closure.
+    const drain = new Promise((resolve) => {
+      server.close(() => resolve());
+      const force = setTimeout(() => {
+        server.closeAllConnections?.();
+        resolve();
+      }, 5_000);
+      force.unref?.();
+    });
+
     const deadline = setTimeout(() => process.exit(1), 30_000);
+    deadline.unref?.();
     try {
-      await worker.stop();
+      await Promise.all([drain, worker.stop()]);
       closeDb();
     } finally {
       clearTimeout(deadline);
@@ -91,10 +122,12 @@ export async function startServer({ port = config.port, db = getDb() } = {}) {
     process.exit(0);
   };
 
-  process.on('SIGINT', () => shutdown('SIGINT'));
-  process.on('SIGTERM', () => shutdown('SIGTERM'));
+  const onSigint = () => shutdown('SIGINT');
+  const onSigterm = () => shutdown('SIGTERM');
+  process.on('SIGINT', onSigint);
+  process.on('SIGTERM', onSigterm);
 
-  return { app, server, worker };
+  return { app, server, worker, detachListeners };
 }
 
 if (import.meta.url === `file://${process.argv[1]}`) {
