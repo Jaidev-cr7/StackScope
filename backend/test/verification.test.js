@@ -806,11 +806,9 @@ describe('the GitHub import', () => {
 
     const chunks = [];
     const pack = create({ gzip: true, cwd: source }, ['package.json', 'src/index.js']);
-    pack.on('data', (chunk) => chunks.push(chunk));
-    await new Promise((resolve, reject) => {
-      pack.on('end', resolve);
-      pack.on('error', reject);
-    });
+    for await (const chunk of pack) {
+      chunks.push(Buffer.from(chunk));
+    }
     const archive = Buffer.concat(chunks);
 
     const client = {
