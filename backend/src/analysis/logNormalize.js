@@ -71,7 +71,8 @@ export function normalizeTimestamps(text) {
 
 // --- job and step boundaries ---------------------------------------------
 
-const GROUP_START = /^(?:::|##\[)\s*(group|debug)\s*(.*?)\s*(?:::|##\])?\s*$/i;
+const MAX_LINE_SCAN = 4096;
+const GROUP_START = /^(?:::|##\[)\s*(group|debug)(?:\s+([^\r\n]{0,512}?))?\s*(?:::|##\])?$/i;
 const GROUP_END = /^(?:::|##\[)\s*endgroup\s*(?:::|##\])?\s*$/i;
 const STEP_HEADER = /^##\[group\](.+)$/;
 const JOB_HEADER = /^##\[group\]Run\s+(.+?)(?:\s*\(\d+\/\d+\))?\s*$/;
@@ -94,16 +95,17 @@ export function segmentByStep(text) {
 
   for (const rawLine of String(text).split('\n')) {
     const line = stripAnsi(rawLine);
-    if (STEP_HEADER.test(line)) {
+    const scan = line.length > MAX_LINE_SCAN ? line.slice(0, MAX_LINE_SCAN) : line;
+    if (STEP_HEADER.test(scan)) {
       push();
-      current.name = line.match(STEP_HEADER)[1].trim();
+      current.name = scan.match(STEP_HEADER)[1].trim();
       continue;
     }
-    if (GROUP_END.test(line.trim())) {
+    if (GROUP_END.test(scan.trim())) {
       push();
       continue;
     }
-    const genericGroup = line.match(GROUP_START);
+    const genericGroup = scan.match(GROUP_START);
     if (genericGroup) {
       push();
       current.name = genericGroup[2]?.trim() || genericGroup[1];
@@ -154,7 +156,7 @@ const ERROR_SIGNALS = [
   { re: /\b\d+ (?:tests? )?failures?\b|\b\d+ (?:tests? )?errors?\b/i, weight: 85, kind: 'test-summary' },
   { re: /^\s*\[error\]|^\s*\[ERROR\]|^error:/i, weight: 80, kind: 'log-error' },
   { re: /^\s*[EW]:\s|\bBUILD FAILURE\b|compilation failed/i, weight: 95, kind: 'compiler-error' },
-  { re: /\bnpm ERR!|error TS\d+|\b[Ee]rror:\s+.*\.java\b/i, weight: 90, kind: 'tool-error' },
+  { re: /\bnpm ERR!|error TS\d+|\b[Ee]rror:\s+[^\r\n]{0,200}\.java\b/i, weight: 90, kind: 'tool-error' },
   { re: /\bTraceback \(most recent call last\)/, weight: 90, kind: 'python-traceback' },
   { re: /\bModuleNotFoundError\b|\bImportError\b|\bFileNotFoundError\b/, weight: 90, kind: 'import-error' },
   { re: /\bECONNREFUSED\b|\bETIMEDOUT\b|\bECONNRESET\b|\bfetch failed\b|\bgetaddrinfo\b/i, weight: 75, kind: 'network' },
@@ -164,10 +166,11 @@ const ERROR_SIGNALS = [
 ];
 
 export function scoreLine(line) {
+  const sample = typeof line === 'string' && line.length > MAX_LINE_SCAN ? line.slice(0, MAX_LINE_SCAN) : line;
   let weight = 0;
   let kind = null;
   for (const signal of ERROR_SIGNALS) {
-    if (signal.re.test(line) && signal.weight > weight) {
+    if (signal.re.test(sample) && signal.weight > weight) {
       weight = signal.weight;
       kind = signal.kind;
     }

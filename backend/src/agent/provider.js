@@ -645,26 +645,22 @@ export function createLiveProvider({ apiKey, model, fallbackModel, reasoningLeve
             ? callParts
             : calls.map((call) => ({ functionCall: { name: call.name, args: call.args ?? {} } })),
         });
-        contents.push({
-          role: 'user',
-          parts: answered.map(({ call, output }) => ({
-            functionResponse: {
-              name: call.name,
-              ...(call.id ? { id: call.id } : {}),
-              response: output,
-            },
-          })),
-        });
+        const userParts = answered.map(({ call, output }) => ({
+          functionResponse: {
+            name: call.name,
+            ...(call.id ? { id: call.id } : {}),
+            response: output,
+          },
+        }));
 
-        // When the budget is nearly spent, the model is told to stop
-        // exploring and answer. Without this it spends every remaining step
-        // reading files and never produces the JSON the caller needs.
+        // When the budget is nearly spent, append the wrap-up instruction to
+        // this same user turn so history strictly alternates user/model turns.
         if (step >= MAX_STEPS - 1) {
-          contents.push({
-            role: 'user',
-            parts: [{ text: 'You have no tool calls left. Answer now with the JSON object and nothing else.' }],
+          userParts.push({
+            text: 'You have no tool calls left. Answer now with the JSON object and nothing else.',
           });
         }
+        contents.push({ role: 'user', parts: userParts });
       }
 
       // The budget is spent: answer with what we have rather than looping.

@@ -105,8 +105,9 @@ export function detectPackageManagers({ files = [], manifest = null, yarnLock = 
   // installations are not interchangeable.
   const conflicts = [];
   if (lockfiles.length > 1) {
+    const labelFor = (name) => LOCKFILES[name] ?? (name === 'yarn' ? 'yarn.lock' : name);
     conflicts.push(
-      `the checkout has more than one lockfile (${lockfiles.map((name) => LOCKFILES[name]).join(', ')}), ` +
+      `the checkout has more than one lockfile (${lockfiles.map(labelFor).join(', ')}), ` +
         'so the package manager it uses cannot be determined',
     );
   }

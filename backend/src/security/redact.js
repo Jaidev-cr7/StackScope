@@ -40,10 +40,10 @@ import { createHash } from 'node:crypto';
  * to apply to any text, including a quotation of source code.
  */
 export const CREDENTIAL_PATTERNS = [
-  // PEM private key blocks, whole thing.
+  // PEM private key blocks, whole thing (bounded to prevent ReDoS on unclosed headers).
   {
     name: 'private-key',
-    pattern: /-----BEGIN[^-]{0,40}PRIVATE KEY-----[\s\S]*?-----END[^-]{0,40}PRIVATE KEY-----/g,
+    pattern: /-----BEGIN[^-\r\n]{0,40}PRIVATE KEY-----[\s\S]{0,16384}?-----END[^-\r\n]{0,40}PRIVATE KEY-----/g,
     replacement: '[REDACTED:private-key]',
   },
   // GitHub tokens: ghp_, gho_, ghu_, ghs_, ghr_, github_pat_.
@@ -171,7 +171,7 @@ export const AMBIGUOUS_PATTERNS = [
   {
     name: 'credential-assignment',
     pattern:
-      /(["']?\b[A-Za-z0-9_.-]*(?:password|passwd|secret|api[_-]?key|access[_-]?token|auth[_-]?token|private[_-]?key|client[_-]?secret|credential)s?[A-Za-z0-9_.-]*["']?\s*[:=]\s*)(["']?)([^\s"',}]{6,})\2/gi,
+      /(["']?[A-Za-z0-9_.-]{0,64}(?:password|passwd|secret|api[_-]?key|access[_-]?token|auth[_-]?token|private[_-]?key|client[_-]?secret|credential)s?[A-Za-z0-9_.-]{0,64}["']?\s*[:=]\s*)(["']?)([^\s"',}]{6,512})\2/gi,
     replacement: '$1$2[REDACTED:credential]$2',
   },
 ];

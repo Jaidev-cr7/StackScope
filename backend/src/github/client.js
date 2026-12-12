@@ -132,6 +132,7 @@ export function createGitHubClient({
 
       if (response.status >= 300 && response.status < 400 && response.headers.get('location')) {
         if (redirects >= MAX_REDIRECTS) {
+          await response.body?.cancel().catch(() => {});
           throw new GitHubError('GitHub redirected too many times.', { code: 'too_many_redirects' });
         }
         redirects += 1;
@@ -139,6 +140,7 @@ export function createGitHubClient({
         try {
           next = new URL(response.headers.get('location'), current);
         } catch {
+          await response.body?.cancel().catch(() => {});
           throw new GitHubError('GitHub redirected to an address that is not a URL.', {
             code: 'invalid_redirect',
           });
@@ -152,11 +154,12 @@ export function createGitHubClient({
           (raw && (next.origin === instance.webOrigin || instance.downloadOrigins?.includes(next.origin)));
         if (next.protocol !== 'https:' || next.username || next.password ||
             (!configuredOrigin && !publicDownload)) {
+          await response.body?.cancel().catch(() => {});
           throw new GitHubError('GitHub redirected to a destination outside the configured download origins.', {
             code: 'invalid_redirect',
           });
         }
-        await response.body?.cancel();
+        await response.body?.cancel().catch(() => {});
         current = next;
         continue;
       }
@@ -171,6 +174,7 @@ export function createGitHubClient({
     const response = await rawRequest(instance, `${base}${path}`, options);
 
     if (!response.ok) {
+      await response.body?.cancel().catch(() => {});
       throw toGitHubError(response, path, instance);
     }
 
@@ -198,7 +202,10 @@ export function createGitHubClient({
       const response = await rawRequest(instance, next, {
         accept: 'application/vnd.github+json',
       });
-      if (!response.ok) throw toGitHubError(response, next.pathname, instance);
+      if (!response.ok) {
+        await response.body?.cancel().catch(() => {});
+        throw toGitHubError(response, next.pathname, instance);
+      }
 
       const data = await response.json();
       const items = Array.isArray(data) ? data : (data.items ?? data.workflow_runs ?? data.workflows ?? data.jobs ?? []);

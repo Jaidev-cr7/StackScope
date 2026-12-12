@@ -294,8 +294,31 @@ export async function verifyDiff({
     }
   };
   const writeFileFor = async (absolute, contents) => {
-    const { writeFile } = await import('node:fs/promises');
-    await writeFile(absolute, contents, 'utf8');
+    const { writeFile, mkdir, lstat, realpath } = await import('node:fs/promises');
+    const realRoot = await realpath(checkoutRoot);
+    const rootWithSep = realRoot.endsWith(path.sep) ? realRoot : `${realRoot}${path.sep}`;
+    const resolvedTarget = path.resolve(absolute);
+    if (!resolvedTarget.startsWith(rootWithSep)) {
+      throw new Error(`Refusing to write outside checkout: ${absolute}`);
+    }
+    // Verify no existing ancestor directory between checkoutRoot and target is a symlink.
+    const parentDir = path.dirname(resolvedTarget);
+    const relSegments = path.relative(realRoot, parentDir).split(path.sep).filter(Boolean);
+    let cursor = realRoot;
+    for (const seg of relSegments) {
+      cursor = path.join(cursor, seg);
+      try {
+        const info = await lstat(cursor);
+        if (info.isSymbolicLink() || !info.isDirectory()) {
+          throw new Error(`Refusing to write through non-directory or symlink: ${cursor}`);
+        }
+      } catch (err) {
+        if (err.code === 'ENOENT') break;
+        throw err;
+      }
+    }
+    await mkdir(parentDir, { recursive: true });
+    await writeFile(resolvedTarget, contents, 'utf8');
   };
   // A diff may delete a file. Deleting it is not the same as emptying it, so
   // the file system is asked to unlink it and the restore path puts it back.

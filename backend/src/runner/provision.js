@@ -68,6 +68,7 @@ export const INSTALL_ENV_ALLOWLIST = Object.freeze([
   'NO_PROXY',
   'YARN_ENABLE_GLOBAL_CACHE',
   'YARN_ENABLE_SCRIPTS',
+  'PNPM_ENABLE_SCRIPTS',
   'PNPM_STORE_DIR',
   'PNPM_HOME',
   'XDG_CACHE_HOME',
@@ -282,6 +283,30 @@ export async function startEgressSandbox({
     await cleanup();
     throw new ExecutionError(
       'The egress proxy could not be reached. The install was not attempted.',
+      DEPENDENCY_SETUP_UNSAFE,
+    );
+  }
+
+  // Wait until egress-proxy.js has actually bound port 3128 so the installer
+  // container does not hit ECONNREFUSED on its first registry request.
+  const readyDeadline = Date.now() + Math.min(timeoutMs, 10_000);
+  let proxyReady = false;
+  while (Date.now() < readyDeadline) {
+    signal?.throwIfAborted();
+    const logs = await runCommandRaw(
+      [dockerBin, 'logs', proxyContainer],
+      { cwd: process.cwd(), env: dockerClientEnv(), timeoutMs: 2_000, signal },
+    );
+    if (`${logs.stdout}\n${logs.stderr}`.includes('egress proxy listening')) {
+      proxyReady = true;
+      break;
+    }
+    await new Promise((r) => setTimeout(r, 150));
+  }
+  if (!proxyReady) {
+    await cleanup();
+    throw new ExecutionError(
+      'The egress proxy did not become ready in time. The install was not attempted.',
       DEPENDENCY_SETUP_UNSAFE,
     );
   }

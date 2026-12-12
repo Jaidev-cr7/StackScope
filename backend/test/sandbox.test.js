@@ -238,9 +238,11 @@ describe('the egress proxy', () => {
     const dockerBin = path.join(root, 'docker');
     let sandbox;
     try {
-      await writeFile(dockerBin, '#!/usr/bin/env node\nif (process.argv[2] === "inspect") console.log("172.30.0.5");\n', {
-        mode: 0o700,
-      });
+      await writeFile(
+        dockerBin,
+        '#!/usr/bin/env node\nif (process.argv[2] === "inspect") console.log("172.30.0.5");\nif (process.argv[2] === "logs") console.log("egress proxy listening on 0.0.0.0:3128");\n',
+        { mode: 0o700 },
+      );
       sandbox = await startEgressSandbox({
         dockerBin,
         sandboxRoot,

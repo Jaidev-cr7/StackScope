@@ -85,14 +85,14 @@ export function relativizePath(rawPath, roots = []) {
     const index = value.indexOf(normalizedRoot);
     if (index !== -1) {
       const candidate = value.slice(index + normalizedRoot.length);
-      // Prefer the longest root that matches, so a nested checkout wins over an
-      // outer one.
-      if (!best || candidate.length < best.length || index > best.index) {
-        best = candidate;
+      // Prefer the longest root that matches (shortest remaining path) or
+      // deepest occurrence in the string.
+      if (!best || candidate.length < best.path.length || (candidate.length === best.path.length && index > best.index)) {
+        best = { path: candidate, index };
       }
     }
   }
-  if (best !== null) return { path: best, external: false };
+  if (best !== null) return { path: best.path, external: false };
 
   if (path.isAbsolute(value)) return { path: path.basename(value), external: true };
   return { path: value, external: false };
@@ -184,15 +184,15 @@ export const FAILURE_CATEGORIES = Object.freeze({
 });
 
 const CATEGORY_RULES = [
-  { category: FAILURE_CATEGORIES.MISSING_DEPENDENCY, re: /Cannot find package|ModuleNotFoundError|ERR_MODULE_NOT_FOUND|command not found|npm ERR! 404|package .* is not installed/i },
+  { category: FAILURE_CATEGORIES.MISSING_DEPENDENCY, re: /Cannot find package|ModuleNotFoundError|ERR_MODULE_NOT_FOUND|command not found|npm ERR! 404|package [^\r\n]{1,120} is not installed/i },
   { category: FAILURE_CATEGORIES.IMPORT_ERROR, re: /does not provide an export named|ImportError|importerror|has no exported member/i },
   { category: FAILURE_CATEGORIES.SYNTAX_ERROR, re: /SyntaxError|Unexpected token|Unexpected end of input|Unexpected identifier/i },
-  { category: FAILURE_CATEGORIES.COMPILE_ERROR, re: /error TS\d+|error:\s*(?:cannot find symbol|package .* does not exist)|\.java:\s*\[?\d+[,\]]*\s*(?:error|cannot find symbol)|\.(?:kt|kts):\d+:\d+\s+\w|Unresolved reference|cannot find symbol/i },
-  { category: FAILURE_CATEGORIES.LINT_FAILURE, re: /\b(?:eslint|ruff|flake8|golangci-lint)\b.*\berror\b|✖ \d+ problems/i },
-  { category: FAILURE_CATEGORIES.TIMEOUT, re: /\b(?:timed? ?out|timeout)\b.*\b(?:after \d+ ?ms|exceeded)\b/i },
+  { category: FAILURE_CATEGORIES.COMPILE_ERROR, re: /error TS\d+|error:\s*(?:cannot find symbol|package [^\r\n]{1,120} does not exist)|\.java:\s*\[?\d+[,\]]*\s*(?:error|cannot find symbol)|\.(?:kt|kts):\d+:\d+\s+\w|Unresolved reference|cannot find symbol/i },
+  { category: FAILURE_CATEGORIES.LINT_FAILURE, re: /\b(?:eslint|ruff|flake8|golangci-lint)\b[^\r\n]{0,200}\berror\b|✖ \d+ problems/i },
+  { category: FAILURE_CATEGORIES.TIMEOUT, re: /\b(?:timed? ?out|timeout)\b[^\r\n]{0,200}\b(?:after \d+ ?ms|exceeded)\b/i },
   { category: FAILURE_CATEGORIES.ENVIRONMENT, re: /ECONNREFUSED|ETIMEDOUT|ECONNRESET|EHOSTUNREACH|fetch failed|ENOTFOUND|EACCES|permission denied|getaddrinfo|Cannot connect|Killed\b|out of memory|OOM/i },
-  { category: FAILURE_CATEGORIES.BUILD_FAILURE, re: /BUILD FAILURE|Gradle build failed|ninja: build stopped|Makefile.*Error|error: build failed/i },
-  { category: FAILURE_CATEGORIES.TEST_ASSERTION, re: /AssertionError|assertion failed|expect\(|expected .* (?:to|but)|Expected values to be strictly equal/i },
+  { category: FAILURE_CATEGORIES.BUILD_FAILURE, re: /BUILD FAILURE|Gradle build failed|ninja: build stopped|Makefile[^\r\n]{0,120}Error|error: build failed/i },
+  { category: FAILURE_CATEGORIES.TEST_ASSERTION, re: /AssertionError|assertion failed|expect\(|expected [^\r\n]{0,200} (?:to|but)|Expected values to be strictly equal/i },
   { category: FAILURE_CATEGORIES.RUNTIME_ERROR, re: /TypeError|ReferenceError|RangeError|\bError\b/ },
 ];
 
@@ -295,13 +295,12 @@ function extractFailingTests(lines, roots) {
   for (let i = 0; i < lines.length; i += 1) {
     const header = lines[i].match(testFileHeader);
     if (!header) continue;
-    const loc = header.groups.loc.match(LOCATION_RE) ?? { path: header.groups.loc };
-    const relative = relativizePath(loc.path, roots);
+    const relative = relativizePath(header.groups.loc, roots);
     const nameMatch = lines[i + 1]?.match(testNameLine);
     tests.push({
       file: relative?.path ?? null,
       external: relative?.external ?? false,
-      line: Number.parseInt(loc.line ?? '0', 10) || null,
+      line: Number.parseInt(header.groups.line ?? '0', 10) || null,
       name: nameMatch?.groups?.name ?? null,
     });
   }
@@ -317,7 +316,9 @@ function extractFailingTests(lines, roots) {
  */
 export function analyzeFailure(rawLog, { roots = [] } = {}) {
   const text = normalizeTimestamps(stripAnsi(String(rawLog ?? '')));
-  const lines = text.split('\n');
+  // Bound individual line lengths before applying line-level regexes so
+  // adversarial megabyte single-line logs cannot stall analysis.
+  const lines = text.split('\n').map((line) => (line.length > 8192 ? line.slice(0, 8192) : line));
 
   const header = extractErrorHeader(lines);
   const frames = [];

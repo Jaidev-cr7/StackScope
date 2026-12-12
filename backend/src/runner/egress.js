@@ -302,6 +302,13 @@ export function createEgressProxy({
       inner.on('connect', (_request, socket) => socket.end('HTTP/1.1 403 Forbidden\r\n\r\n'));
       inner.on('upgrade', (_request, socket) => socket.destroy());
       inner.on('tlsClientError', () => clientSocket.destroy());
+      clientSocket.once('close', () => {
+        try {
+          inner.close();
+        } catch {
+          // Already closed.
+        }
+      });
       clientSocket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
       if (head?.length) clientSocket.unshift(head);
       inner.emit('connection', clientSocket);
