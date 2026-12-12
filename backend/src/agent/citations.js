@@ -17,7 +17,7 @@
 // evidence-backed. The validator never trusts the caller's paths: every one of
 // them is resolved and re-checked against the checkout root.
 import path from 'node:path';
-import { readFile } from 'node:fs/promises';
+import { readTextFileInside, PathViolationError } from '../security/paths.js';
 
 export const CITATION_STATUSES = Object.freeze(['SUPPORTED', 'WRONG_LINE', 'WRONG_QUOTE', 'MISSING_FILE', 'OUTSIDE_CHECKOUT', 'BLANK_LINE']);
 
@@ -46,16 +46,14 @@ export async function validateCitation(citation, { checkoutRoot }) {
     return base('MISSING_FILE', 'The citation does not name a file and line.', undefined);
   }
 
-  const absolute = path.resolve(root, rawFile);
-  const withSep = root.endsWith(path.sep) ? root : `${root}${path.sep}`;
-  if (!absolute.startsWith(withSep)) {
-    return base('OUTSIDE_CHECKOUT', `The cited file is outside the checkout: ${rawFile}`, undefined);
-  }
-
   let contents;
   try {
-    contents = await readFile(absolute, 'utf8');
-  } catch {
+    const result = await readTextFileInside(root, rawFile);
+    contents = result.content;
+  } catch (error) {
+    if (error instanceof PathViolationError) {
+      return base('OUTSIDE_CHECKOUT', `The cited file is outside the checkout: ${rawFile}`, undefined);
+    }
     return base('MISSING_FILE', `The cited file does not exist in the checkout: ${rawFile}`, undefined);
   }
 

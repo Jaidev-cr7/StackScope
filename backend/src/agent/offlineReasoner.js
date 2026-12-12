@@ -14,10 +14,8 @@
 // The difference from a hallucinating model is that every claim here is
 // checkable: the citation validator re-reads the checkout and confirms the
 // quoted line exists and says what was claimed.
-import path from 'node:path';
-import { readFile } from 'node:fs/promises';
-
 import { FAILURE_CATEGORIES } from '../analysis/failure.js';
+import { readTextFileInside } from '../security/paths.js';
 
 /** Frames inside a test file are weaker evidence than frames in source. */
 function isTestPath(file) {
@@ -52,14 +50,10 @@ export function pickSuspectLocation(analysis) {
 
 /** Read the cited line out of the checkout so the citation can be checked. */
 async function quoteLine(checkoutRoot, file, line) {
-  const absolute = path.resolve(checkoutRoot, file);
-  const root = path.resolve(checkoutRoot);
-  const withSep = root.endsWith(path.sep) ? root : `${root}${path.sep}`;
-  if (!absolute.startsWith(withSep)) return null;
-
   let contents;
   try {
-    contents = await readFile(absolute, 'utf8');
+    const result = await readTextFileInside(checkoutRoot, file);
+    contents = result.content;
   } catch {
     return null;
   }
