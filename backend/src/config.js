@@ -122,6 +122,14 @@ const envSchema = z.object({
   // Port 0 means "any free port", which is a test-only convenience and is
   // never what a deployed server wants.
   PORT: z.coerce.number().int().min(1).max(65535).default(4000),
+  HOST: optionalString(),
+
+  // Registration & abuse quotas. Registration is open in development/test and
+  // closed by default in production unless explicitly enabled or an invite code
+  // is configured.
+  ALLOW_REGISTRATION: optionalString(),
+  REGISTRATION_INVITE_CODE: optionalString(),
+  MAX_ACTIVE_RUNS_PER_USER: z.coerce.number().int().min(1).max(1000).default(20),
 
   // The origins allowed to send credentialed requests. Comma-separated.
   FRONTEND_ORIGIN: optionalString(),
@@ -523,6 +531,17 @@ export const config = Object.freeze({
   sandboxRoot: env.SANDBOX_ROOT
     ? path.resolve(repoRoot, env.SANDBOX_ROOT)
     : path.join(backendRoot, '.tmp'),
+
+  host: env.HOST || '127.0.0.1',
+
+  auth: Object.freeze({
+    allowRegistration: boolish(env.ALLOW_REGISTRATION, env.NODE_ENV !== 'production'),
+    inviteCode: env.REGISTRATION_INVITE_CODE || '',
+  }),
+
+  quotas: Object.freeze({
+    maxActiveRunsPerUser: env.MAX_ACTIVE_RUNS_PER_USER,
+  }),
 });
 
 // The application's own live secrets are registered with the redactor.
@@ -542,6 +561,7 @@ registerSecret(config.github.webhookSecret);
 for (const secret of Object.values(config.github.instanceWebhookSecrets)) registerSecret(secret);
 for (const token of Object.values(config.github.instanceTokens)) registerSecret(token);
 registerSecret(config.jwtSecret);
+if (config.auth.inviteCode) registerSecret(config.auth.inviteCode);
 
 // True when the app could actually reach a live model, and what to tell the
 // user when it cannot. The UI surfaces this rather than silently degrading.

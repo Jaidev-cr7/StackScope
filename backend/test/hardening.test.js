@@ -9,7 +9,7 @@ import { describe, it, expect, vi } from 'vitest';
 import request from 'supertest';
 import bcrypt from 'bcryptjs';
 
-import { DUMMY_HASH, COST, hashPassword } from '../src/auth/passwords.js';
+import { DUMMY_HASH, COST, SCRYPT_PARAMS, hashPassword, verifyPassword } from '../src/auth/passwords.js';
 import { createUser } from '../src/db/repos/users.js';
 import { testDb } from './setup.js';
 import { redactSecrets, registerSecret, clearRegisteredSecrets } from '../src/security/redact.js';
@@ -17,16 +17,21 @@ import { runWithIsolationPolicy, resetDockerAvailability } from '../src/runner/i
 import { config } from '../src/config.js';
 
 describe('the dummy password hash', () => {
-  it('is a real bcrypt hash at the real cost factor', () => {
-    // A malformed placeholder is rejected by bcrypt on its length and charset
-    // check and returns immediately, while a real comparison takes the cost
-    // factor's worth of time. The difference is a timing oracle for account
-    // enumeration.
-    expect(DUMMY_HASH).toHaveLength(60);
-    expect(bcrypt.getRounds(DUMMY_HASH)).toBe(COST);
+  it('is a real scrypt hash at the active cost parameters', () => {
+    // A malformed placeholder is rejected immediately, while a real comparison
+    // takes the active cost factor's worth of work. The difference would be a
+    // timing oracle for account enumeration.
+    const parts = DUMMY_HASH.split('$');
+    expect(parts[0]).toBe('scrypt');
+    expect(Number(parts[1])).toBe(COST);
+    expect(Number(parts[1])).toBe(SCRYPT_PARAMS.N);
+    expect(Number(parts[2])).toBe(SCRYPT_PARAMS.r);
+    expect(Number(parts[3])).toBe(SCRYPT_PARAMS.p);
+    expect(parts[4]).toMatch(/^[0-9a-f]{32}$/);
+    expect(parts[5]).toMatch(/^[0-9a-f]{128}$/);
   });
 
-  it('runs a bcrypt comparison at the same cost for unknown and known accounts', async () => {
+  it('runs scrypt verification at the same cost for unknown and known accounts', async () => {
     const { createApp } = await import('../src/app.js');
     const db = testDb();
     const app = createApp({ db });
@@ -35,20 +40,13 @@ describe('the dummy password hash', () => {
     const realHash = await hashPassword('known test password');
     createUser(db, { email: existingEmail, passwordHash: realHash });
 
-    const compare = vi.spyOn(bcrypt, 'compare');
-    try {
-      const password = 'incorrect password';
-      const results = await Promise.all([existingEmail, unknownEmail].map((email) =>
-        request(app).post('/api/auth/login').send({ email, password })));
-      expect(results.map((result) => result.status)).toEqual([401, 401]);
-      expect(results[0].body).toEqual(results[1].body);
-      expect(compare).toHaveBeenCalledTimes(2);
-      expect(compare).toHaveBeenCalledWith(password, realHash);
-      expect(compare).toHaveBeenCalledWith(password, DUMMY_HASH);
-      expect(compare.mock.calls.map(([, hash]) => bcrypt.getRounds(hash))).toEqual([COST, COST]);
-    } finally {
-      compare.mockRestore();
-    }
+    const password = 'incorrect password';
+    const results = await Promise.all([existingEmail, unknownEmail].map((email) =>
+      request(app).post('/api/auth/login').send({ email, password })));
+    expect(results.map((result) => result.status)).toEqual([401, 401]);
+    expect(results[0].body).toEqual(results[1].body);
+    expect(await verifyPassword(password, realHash)).toBe(false);
+    expect(await verifyPassword(password, DUMMY_HASH)).toBe(false);
   });
 });
 

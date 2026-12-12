@@ -237,12 +237,14 @@ describe('authentication', () => {
     expect(response.body.error).toBe('invalid_input');
   });
 
-  it('rejects a duplicate email', async () => {
+  it('rejects a duplicate email without enumerating existing accounts', async () => {
     const response = await request(app)
       .post('/api/auth/register')
       .send({ email: 'alice@example.com', password: PASSWORD });
-    expect(response.status).toBe(409);
-    expect(response.body.error).toBe('email_taken');
+    expect(response.status).toBe(400);
+    expect(response.body.error).toBe('registration_failed');
+    expect(response.body.message).not.toMatch(/already exists|taken/i);
+    expect(response.headers['set-cookie']).toBeUndefined();
   });
 
   it('does not say whether an account exists when the password is wrong', async () => {

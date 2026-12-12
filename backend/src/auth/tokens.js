@@ -11,6 +11,7 @@ export const COOKIE_NAME = 'ci_session';
 
 export function signToken(userId) {
   return jwt.sign({ sub: userId }, config.jwtSecret, {
+    algorithm: 'HS256',
     expiresIn: config.jwtTtlSeconds,
     jwtid: randomUUID(),
     issuer: 'ci-investigator',
@@ -21,6 +22,7 @@ export function signToken(userId) {
 function decodeSession(token) {
   try {
     const payload = jwt.verify(token, config.jwtSecret, {
+      algorithms: ['HS256'],
       issuer: 'ci-investigator',
       audience: 'ci-investigator-web',
     });

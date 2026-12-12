@@ -27,6 +27,7 @@ import { config, githubRegistry, llmAvailability, githubAvailability } from './c
 import { logger } from './logger.js';
 import { getDb } from './db/index.js';
 import { authRoutes } from './auth/routes.js';
+import { optionalAuth } from './auth/middleware.js';
 import { runRoutes } from './routes/runs.js';
 import { repositoryRoutes } from './routes/repositories.js';
 import { githubWebhookRoutes } from './routes/githubWebhook.js';
@@ -102,6 +103,30 @@ export function createApp({ db = getDb(), limiters, githubClient = null, webhook
     secret: webhookSecret,
     enabled: config.github.mode === 'live' || Boolean(githubClient),
   }));
+
+  // Explicit CSRF protection for state-changing API requests (excluding
+  // server-to-server GitHub webhooks above). Rejects cross-origin browser
+  // requests and cross-site Fetch Metadata even on sibling subdomains.
+  const STATE_CHANGING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
+  app.use('/api', (req, res, next) => {
+    if (!STATE_CHANGING_METHODS.has(req.method)) return next();
+    const origin = req.get('Origin');
+    if (origin && !config.frontendOrigins.includes(origin)) {
+      return res.status(403).json({
+        error: 'csrf_origin_denied',
+        message: 'Cross-origin state-changing requests are not allowed.',
+      });
+    }
+    const fetchSite = req.get('Sec-Fetch-Site');
+    if (fetchSite && fetchSite.toLowerCase() === 'cross-site') {
+      return res.status(403).json({
+        error: 'csrf_origin_denied',
+        message: 'Cross-site state-changing requests are not allowed.',
+      });
+    }
+    return next();
+  });
+
   app.use(express.json({ limit: '256kb' }));
 
   app.get('/api/health', (_req, res) => {
@@ -109,11 +134,21 @@ export function createApp({ db = getDb(), limiters, githubClient = null, webhook
   });
 
   // What the app can currently do, so the UI can be honest instead of
-  // pretending an integration is live.
-  app.get('/api/system', (_req, res) => {
-    res.json({
-      llm: llmAvailability(),
-      github: { ...githubAvailability(), webUrls: githubRegistry.instances.map((instance) => instance.webUrl) },
+  // pretending an integration is live. Unauthenticated callers receive only
+  // minimal public capability flags (omitting internal GHE URLs, model names,
+  // and execution policy).
+  app.get('/api/system', optionalAuth(db), (req, res) => {
+    const llm = llmAvailability();
+    const github = githubAvailability();
+    if (!req.userId) {
+      return res.json({
+        llm: { mode: llm.mode, configured: llm.configured, live: llm.live },
+        github: { mode: github.mode, configured: github.configured, live: github.live },
+      });
+    }
+    return res.json({
+      llm,
+      github: { ...github, webUrls: githubRegistry.instances.map((instance) => instance.webUrl) },
       execution: {
         allowed: config.execution.allowed,
         reason: config.execution.allowed

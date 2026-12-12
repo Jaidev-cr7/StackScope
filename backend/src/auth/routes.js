@@ -4,13 +4,15 @@
 // account" from "wrong password" (both 401 with the same message), and
 // registration does not leak whether an email is already taken beyond the
 // minimum the UI needs to show a useful message.
+import { timingSafeEqual } from 'node:crypto';
 import { Router } from 'express';
 import rateLimit from 'express-rate-limit';
 import { z } from 'zod';
+import { config } from '../config.js';
 import { getDb } from '../db/index.js';
 import * as users from '../db/repos/users.js';
 import * as audit from '../db/repos/audit.js';
-import { hashPassword, verifyPassword, DUMMY_HASH } from './passwords.js';
+import { hashPassword, verifyPassword, needsRehash, DUMMY_HASH } from './passwords.js';
 import { COOKIE_NAME, revokeToken, signToken, setSessionCookie, clearSessionCookie } from './tokens.js';
 import { optionalAuth, requireAuth } from './middleware.js';
 import { asyncHandler } from '../http/asyncHandler.js';
@@ -32,7 +34,15 @@ const passwordSchema = z
 const registerSchema = z.object({
   email: emailSchema,
   password: passwordSchema,
+  inviteCode: z.string().max(200).optional(),
 });
+
+function inviteMatches(supplied, expected) {
+  if (!expected || typeof supplied !== 'string') return false;
+  const a = Buffer.from(supplied);
+  const b = Buffer.from(expected);
+  return a.length === b.length && timingSafeEqual(a, b);
+}
 
 const loginSchema = z.object({
   email: emailSchema,
@@ -81,28 +91,30 @@ export function authRoutes({ db = getDb(), limiters = createAuthLimiters() } = {
       });
     }
 
-    const { email, password } = parsed.data;
-    const existing = users.findUserByEmail(db, email);
-    if (existing) {
-      return res.status(409).json({
-        error: 'email_taken',
-        message: 'An account with that email already exists.',
-      });
+    const { email, password, inviteCode } = parsed.data;
+    if (!config.auth.allowRegistration) {
+      if (!config.auth.inviteCode || !inviteMatches(inviteCode, config.auth.inviteCode)) {
+        return res.status(403).json({
+          error: 'registration_disabled',
+          message: config.auth.inviteCode
+            ? 'A valid invite code is required to register.'
+            : 'Public registration is disabled on this server.',
+        });
+      }
     }
-
+    // Always spend the same scrypt password-hashing work before checking
+    // uniqueness so duplicate-email timing matches new-account timing, and
+    // return a generic error that does not reveal whether the email exists.
     const passwordHash = await hashPassword(password);
 
     let user;
     try {
       user = users.createUser(db, { email, passwordHash });
     } catch (error) {
-      // The check above is a check-then-act, so two concurrent registrations
-      // of the same email can both pass it. The database is the arbiter, and
-      // the answer is still a 409 - not a 500.
       if (error?.code === 'EMAIL_TAKEN') {
-        return res.status(409).json({
-          error: 'email_taken',
-          message: 'An account with that email already exists.',
+        return res.status(400).json({
+          error: 'registration_failed',
+          message: 'Unable to complete registration. Check your details or sign in.',
         });
       }
       throw error;
@@ -139,6 +151,17 @@ export function authRoutes({ db = getDb(), limiters = createAuthLimiters() } = {
         metadata: { email, reason: 'invalid_credentials' },
       });
       return res.status(401).json({ error: 'invalid_credentials', message: 'Email or password is incorrect.' });
+    }
+
+    // Transparently upgrade legacy bcrypt hashes (or outdated scrypt params)
+    // to the current scrypt configuration on successful login.
+    if (needsRehash(row.password_hash)) {
+      try {
+        const upgraded = await hashPassword(password);
+        users.updatePasswordHash(db, row.id, upgraded);
+      } catch (upgradeError) {
+        logger.warn({ err: upgradeError, userId: row.id }, 'could not upgrade password hash');
+      }
     }
 
     const user = users.toPublicUser(row);

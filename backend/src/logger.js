@@ -43,7 +43,8 @@ export const logger = pino({
         if (value == null || typeof value !== 'object') return value;
         if (depth > 5) return '[truncated]';
         if (Array.isArray(value)) return value.map((item) => sanitize(item, depth + 1));
-        if (Object.getPrototypeOf(value) !== Object.prototype) return value;
+        const proto = Object.getPrototypeOf(value);
+        if (proto !== Object.prototype && proto !== null) return value;
         return Object.fromEntries(Object.entries(value).map(([name, item]) => [
           name, sanitize(item, depth + 1),
         ]));

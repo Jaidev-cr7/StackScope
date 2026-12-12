@@ -51,3 +51,7 @@ export function toPublicUser(row) {
 export function countUsers(db) {
   return db.prepare('SELECT COUNT(*) AS count FROM users').get().count;
 }
+
+export function updatePasswordHash(db, userId, passwordHash) {
+  db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(passwordHash, userId);
+}
