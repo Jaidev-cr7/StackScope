@@ -115,3 +115,11 @@ docker-compose.override.yml
 docker-compose.override.yaml
 docker-compose.local.yml
 docker-compose.local.yaml
+
+# Source maps, local tarballs, and test/coverage caches
+*.js.map
+*.css.map
+*.tar.gz
+*.tgz
+.vitest/
+.nyc_output/
