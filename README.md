@@ -67,10 +67,10 @@ The result is a system whose output can be trusted in the specific sense that ev
 
 | Layer | Stack |
 |---|---|
-| Frontend | React 18, React Router 6, TanStack Query 5, Vite 5, hand-written CSS design tokens, Vitest + Testing Library |
-| Backend | Node 20+, Express 4, better-sqlite3 11, zod, pino, helmet, cookie-parser, express-rate-limit, jsonwebtoken, bcryptjs |
+| Frontend | React 18, React Router 7, TanStack Query 5, Vite 8, hand-written CSS design tokens, Vitest 5 + Testing Library |
+| Backend | Node 20+, Express 4, better-sqlite3 11, zod 4, pino, helmet, cookie-parser, express-rate-limit, jsonwebtoken (HS256), async `crypto.scrypt` (+ legacy `bcryptjs` migration) |
 | AI | `@google/genai` (Gemini), a bounded tool-calling loop, an on-disk record/replay cache |
-| Execution | `tar` for archives, `diff` for patches, Node's `child_process` with `shell: false`, optional Docker isolation |
+| Execution | `tar` 8 for archives, `diff` for patches, Node's `child_process` with `shell: false`, optional Docker isolation |
 | Data | SQLite with WAL, forward-only migrations, one repository per table |
 | Integration | GitHub REST API (read-only), Server-Sent Events |
 
@@ -298,7 +298,7 @@ sequenceDiagram
 
     U->>F: Sign in (email, password)
     F->>A: POST /api/auth/login
-    A->>D: findUserByEmail + bcrypt compare
+    A->>D: findUserByEmail + async scrypt verify
     A-->>F: 200 { user } + Set-Cookie: ci_session
 
     U->>F: Pick a fixture, tick "run the test command"
@@ -341,7 +341,7 @@ sequenceDiagram
 
 ### 3.2 What happens, in order
 
-1. **Authentication.** The client posts credentials; the backend spends a bcrypt comparison whether or not the account exists, so the response time does not reveal it. Success sets an HttpOnly session cookie.
+1. **Authentication.** The client posts credentials; the backend spends an async `crypto.scrypt` verification (on the libuv threadpool) whether or not the account exists, so the response time does not reveal it. Legacy bcrypt hashes are transparently upgraded to scrypt on login. Success sets an HttpOnly session cookie.
 2. **Starting a run.** The client posts a fixture id (or a GitHub run URL) and the execution consent. The backend creates the run, records a `run.created` event and enqueues an `investigate` job with a dedupe key, so a double submit cannot start two investigations of the same run.
 3. **The stream opens.** The run detail page opens an `EventSource`. The server replays everything after the last event the client saw, then polls for new events every 700 ms and sends a heartbeat comment every 15 s.
 4. **The worker claims the job.** A conditional `UPDATE` inside a transaction leases it. Two workers racing for the same row cannot both win: the loser sees a zero row count and moves on. Leases expire, so a worker killed mid-job does not strand the job.
@@ -459,11 +459,10 @@ graph TB
 ci-investigator/
 ├── backend/
 │   ├── src/
-│   │   ├── app.js                     Express app: middleware stack, routes, error handler
-│   │   ├── server.js                  Listener, boot recovery, graceful shutdown
+│   │   ├── app.js                     Express app: middleware stack, CSRF origin checks, routes, error handler
+│   │   ├── server.js                  Listener, boot recovery, orphan cleanup, graceful shutdown
 │   │   ├── worker.js                  Job consumer: the investigation pipeline
 │   │   ├── config.js                  Every environment variable, validated once with zod
-│   │   ├── server.js                  Listener, boot checks, graceful shutdown
 │   │   ├── logger.js                  pino instance with credential redaction
 │   │   ├── agent/
 │   │   │   ├── provider.js            live / replay / offline providers, the tool loop
@@ -491,10 +490,10 @@ ci-investigator/
 │   │   │   ├── client.js              The read-only REST client
 │   │   │   └── import.js              The import service
 │   │   ├── auth/
-│   │   │   ├── passwords.js           bcrypt hashing and comparison
-│   │   │   ├── tokens.js              JWT signing and the session cookie
+│   │   │   ├── passwords.js           Async scrypt hashing with legacy bcrypt migration
+│   │   │   ├── tokens.js              HS256 JWT signing and the session cookie
 │   │   │   ├── middleware.js          requireAuth, optionalAuth, loadOwnedRun
-│   │   │   └── routes.js              Register, login, logout, session
+│   │   │   └── routes.js              Register (non-enumerating), login, logout, session
 │   │   ├── db/
 │   │   │   ├── index.js               Connection, pragmas, test database
 │   │   │   ├── migrations.js          The schema and its indexes
@@ -505,7 +504,7 @@ ci-investigator/
 │   │   ├── fixtures/catalog.js        Access to the fixture definitions
 │   │   ├── http/errors.js             The error type the API speaks
 │   │   └── routes/runs.js             The run API and the event stream
-│   └── test/                          Seven suites
+│   └── test/                          22 suites (unit, integration, security & remediation)
 ├── frontend/
 │   ├── index.html
 │   ├── vite.config.js
@@ -520,7 +519,7 @@ ci-investigator/
 │       ├── pages/                     Login, Register, Dashboard, RunDetail, SessionExpired
 │       ├── utils/format.js            Presentation helpers
 │       ├── styles/                    Design tokens and the stylesheet
-│       └── __tests__/                 Five suites
+│       └── __tests__/                 7 suites (unit, component, cache isolation & app)
 ├── fixtures/
 │   ├── definitions/                   Eight failing projects, one readable file each
 │   ├── expected.json                  Hand-written ground truth
@@ -530,7 +529,8 @@ ci-investigator/
 ├── eval/run-eval.js                   The evaluation harness
 ├── scripts/
 │   ├── check-all.js                   Every check, one PASS/FAIL table
-│   └── setup-env.js                   Creates the local environment files
+│   ├── setup-env.js                   Creates the local environment files (0600 for backend/.env)
+│   └── test-docker-nginx.sh           Docker Compose & Nginx security header smoke test
 ├── deploy/nginx.conf                 Serves the bundle and proxies /api
 ├── Dockerfile                         The backend image
 ├── frontend/Dockerfile                The frontend image
@@ -846,13 +846,13 @@ All endpoints are under `/api`. Request and response bodies are JSON. Every endp
 | Method | Endpoint | Auth | Purpose |
 |---|---|---|---|
 | `GET` | `/api/health` | none | Liveness probe. Returns `{ ok, service, time }`. |
-| `GET` | `/api/system` | none | What the installation can currently do: the LLM and GitHub availability, and whether repository execution is permitted. |
+| `GET` | `/api/system` | optional | What the installation can currently do. Unauthenticated callers receive minimal public flags; signed-in users also receive configured GitHub `webUrls`, LLM model info, and execution policy. |
 
 ### Authentication
 
 | Method | Endpoint | Auth | Purpose |
 |---|---|---|---|
-| `POST` | `/api/auth/register` | none | Create an account. Body `{ email, password }`. Passwords are at least 10 characters. Returns `201 { user }` and sets the session cookie. `409` if the email is taken. Rate limited to 10 per hour. |
+| `POST` | `/api/auth/register` | none | Create an account. Body `{ email, password, inviteCode? }`. Passwords are at least 10 characters. Returns `201 { user }` and sets the session cookie. Returns a non-enumerating `400 registration_failed` on duplicate email (after equal-cost scrypt hashing) and `403 registration_disabled` when `ALLOW_REGISTRATION=false` (the production default) without a valid `inviteCode`. Rate limited to 10 per hour. |
 | `POST` | `/api/auth/login` | none | Exchange credentials for the session cookie. Returns `{ user }`. `401` with an identical message whether the account is unknown or the password is wrong. Rate limited to 20 per 15 minutes. |
 | `POST` | `/api/auth/logout` | optional | Revoke the current token, clear the session cookie and audit the logout. Returns `{ ok: true }`. |
 | `GET` | `/api/auth/session` | required | The current user. `401` when the session is missing or invalid. |
@@ -862,10 +862,10 @@ All endpoints are under `/api`. Request and response bodies are JSON. Every endp
 | Method | Endpoint | Auth | Purpose |
 |---|---|---|---|
 | `GET` | `/api/runs` | required | The caller's runs. Query: `limit` (1–100, default 50), `offset` (default 0), `sort` (`created_at` \| `updated_at` \| `state`, default `created_at`). Returns `{ runs, total, limit, offset }`. |
-| `POST` | `/api/runs` | required | Start an investigation. Body: `fixtureId` **or** `runUrl`, and `allowExecution` (default `false`). Returns `201 { run }`. The run is `CREATED` and a job is enqueued. |
+| `POST` | `/api/runs` | required | Start an investigation. Body: `fixtureId` **or** `runUrl` / `repositoryUrl`, and `allowExecution` (default `false`). Returns `201 { run }` or `429 quota_exceeded` when the user reaches `MAX_ACTIVE_RUNS_PER_USER`. |
 | `GET` | `/api/runs/fixtures` | required | The fixtures available to investigate: `{ fixtures: [{ id, title, kind, fileCount }] }`. |
 | `GET` | `/api/runs/:runId` | required | One run with its diagnosis, timeline and patches. `404` for a run belonging to another account. |
-| `GET` | `/api/runs/:runId/stream` | required | The event stream (SSE). Resumes from the `Last-Event-ID` header or the `lastEventId` query parameter. |
+| `GET` | `/api/runs/:runId/stream` | required | The event stream (SSE). Resumes from `Last-Event-ID` or `lastEventId`, closes automatically once the run reaches a terminal state, and enforces per-user (`10`) and global (`200`) active stream limits (`429 too_many_streams`). |
 
 ### The event stream
 
@@ -878,7 +878,7 @@ data: <json payload>
 
 ```
 
-A comment frame (`: keep-alive`) is sent every 15 seconds to keep intermediaries from dropping an idle connection. The eighteen event types are `run.created`, `run.state`, `run.failed`, `job.queued`, `source.ready`, `log.ready`, `step.discovered`, `agent.started`, `agent.tool_call`, `agent.tool_result`, `agent.diagnosis`, `patch.ready`, `verification.started`, `verification.result`, `run.completed`, `log`, `tracking.updated` and `run.cancelled`.
+A comment frame (`: keep-alive`) is sent every 15 seconds to keep intermediaries from dropping an idle connection. The nineteen event types are `run.created`, `run.state`, `run.failed`, `job.queued`, `source.ready`, `log.ready`, `step.discovered`, `agent.started`, `agent.tool_call`, `agent.tool_result`, `agent.diagnosis`, `patch.ready`, `dependency.setup`, `verification.started`, `verification.result`, `run.completed`, `log`, `tracking.updated` and `run.cancelled`.
 
 ### Error shape
 
@@ -967,7 +967,7 @@ docker compose up --build
 
 The frontend is served by nginx on port 8080 and proxies `/api` to the backend, so the browser only ever talks to one origin and the session cookie stays first-party. The backend's state — the database, the sandbox and the recording cache — lives on a named volume.
 
-The existing Compose setup serves the web application and fixture investigations with repository execution disabled. Nginx binds to loopback by default and the backend runs as an unprivileged user. Put a TLS terminator in front of nginx for the production Secure session cookie.
+The existing Compose setup serves the web application and fixture investigations with repository execution disabled. Both containers run unprivileged (`node` and `nginxinc/nginx-unprivileged:1.27-alpine` on port 8080) with `cap_drop: [ALL]` and `no-new-privileges:true`, production source maps disabled, and CSP/`X-Frame-Options`/`Permissions-Policy` headers on both routes and `/assets/`. Nginx binds to loopback by default; put a TLS terminator in front of nginx for the production `Secure` session cookie and HSTS. Run `./scripts/test-docker-nginx.sh` to validate the Compose config and live container headers.
 
 For repository verification, run the backend as a dedicated unprivileged service on the Linux host that runs the sandbox daemon. The backend needs Docker CLI access and OpenSSL. The daemon must see the backend's workspace and proxy mount paths at the same absolute locations. Set `ALLOW_REPO_EXECUTION=true` and choose the sandbox runtime only on that installation. The bundled Compose backend has no Docker socket mount.
 
@@ -983,6 +983,10 @@ Every application setting is read and validated in one place (`backend/src/confi
 | `JWT_SECRET` | In production | dev fallback | Signs the session cookie. In production the server refuses to start if it is empty, a known placeholder, the development fallback, or shorter than 32 characters. |
 | `JWT_TTL_SECONDS` | No | `43200` (12 h) | Session lifetime. Between 60 seconds and 30 days. |
 | `PORT` | No | `4000` | The port the API listens on. |
+| `HOST` | No | `127.0.0.1` | The interface the API binds to (`0.0.0.0` in Docker Compose). |
+| `ALLOW_REGISTRATION` | No | `true` (dev/test), `false` (prod) | Controls whether public self-registration is enabled on `POST /api/auth/register`. |
+| `REGISTRATION_INVITE_CODE` | No | empty | Optional invite code permitting registration when `ALLOW_REGISTRATION=false`. |
+| `MAX_ACTIVE_RUNS_PER_USER` | No | `20` | Maximum concurrent non-terminal investigations per account. |
 | `NODE_ENV` | No | `development` | `development` \| `test` \| `production`. `production` enables the secret checks, marks the session cookie `Secure`, and requires a container runtime before repository code may be executed. |
 | `FRONTEND_ORIGIN` | In production | `http://localhost:5173` | Comma-separated list of origins allowed to send credentialed requests. In production the server refuses to start while it still points at the development server. |
 | `LLM_MODE` | No | `replay` | `live` calls the provider; `replay` serves recorded responses and makes no network call. |
@@ -1071,11 +1075,11 @@ It writes `eval/results.json` and exits non-zero if any fixture regresses.
 
 ### Passwords
 
-bcrypt, cost 10 (4 under test, so the suite stays fast). A malformed hash is treated as "wrong password" rather than as an error. The hash column is never selected into an API response — `toPublicUser()` returns `{ id, email, createdAt }` and nothing else.
+Asynchronous `crypto.scrypt` (`N=16384, r=8, p=1`, 64-byte key, running off the event loop on the libuv threadpool; `N=1024` under test) with timing-safe verification and a startup-generated `DUMMY_HASH` so unknown accounts spend the same CPU work as known accounts. Existing legacy `bcryptjs` hashes remain verifiable and are transparently upgraded to `scrypt` on successful login. A malformed hash is treated as "wrong password" rather than as an error. The hash column is never selected into an API response — `toPublicUser()` returns `{ id, email, createdAt }` and nothing else.
 
-### Sessions
+### Sessions and CSRF
 
-A signed JWT carries a user ID, token ID and expiry. The cookie is HttpOnly and SameSite=Lax, with Secure enabled in production. The backend checks account existence and the revocation digest before granting access. Active SSE connections repeat that check while streaming.
+A signed `HS256` JWT carries a user ID, token ID and expiry. The cookie is `HttpOnly` and `SameSite=Lax`, with `Secure` enabled in production. State-changing `/api/*` endpoints (excluding signed GitHub webhooks) also validate the `Origin` header against `FRONTEND_ORIGIN` and reject `Sec-Fetch-Site: cross-site` requests. The backend checks account existence and the revocation digest before granting access, and active SSE connections repeat that check while streaming.
 
 ### Authentication middleware
 
@@ -1095,7 +1099,7 @@ Every request body is validated with zod before it reaches a handler, and the bo
 
 ### Archive extraction
 
-Two passes. The first validates every entry — path length, absolute paths, `..` segments, resolved escapes, depth, entry type, per-file size and total decompressed size — and writes nothing. The decompressed size is measured on the gunzip stream, so a decompression bomb is aborted mid-flight. The second pass extracts, writing only the entries that passed.
+Three passes. The first (`tar` v8 pull-parser) validates every entry — path length, absolute paths, `..` segments, resolved escapes, depth, entry type, per-file size (`File`, `OldFile`, `ContiguousFile`) and total decompressed size — and drains the parser completely before writing anything. The decompressed size is measured on the gunzip stream, so a decompression bomb is aborted mid-flight. The second pass extracts only the allowlisted entries. The third pass (`verifyExtractedTree`) walks the final post-strip directory tree and re-verifies every symlink and symlink chain against the final checkout root.
 
 Links are checked rather than blanket-refused. A link whose target resolves outside the checkout is rejected (`LINK_ESCAPE`), because it would let a later read or write escape the sandbox. A link whose target stays inside is allowed, because real repositories use them — a monorepo sharing a package, a test fixture pointing at another fixture — and refusing every one of them would make the integration useless without making it any safer.
 
@@ -1136,23 +1140,23 @@ Registration, login, logout, denied sessions and run activity are written to `au
 | Node.js 20+ | everywhere | The runtime. `node --test` is also the fixture runner. |
 | Express 4 | `backend/src/app.js`, `routes/` | The HTTP layer. |
 | better-sqlite3 11 | `backend/src/db/` | Synchronous SQLite. Every query is a local file read, and the worker and the API share one connection. |
-| zod 3 | `config.js`, `auth/routes.js`, `routes/runs.js` | Environment validation and request validation. |
+| zod 4 | `config.js`, `auth/routes.js`, `routes/runs.js` | Environment validation and request validation. |
 | pino 9 + pino-http 10 | `backend/src/logger.js` | Structured logging with credential redaction. |
 | helmet 8 | `backend/src/app.js` | Security headers. |
 | cors 2 | `backend/src/app.js` | Credentialed cross-origin access from the dev server. |
 | cookie-parser 1 | `backend/src/app.js` | Reading the session cookie. |
 | express-rate-limit 7 | `app.js`, `auth/routes.js` | The three rate-limit layers. |
-| jsonwebtoken 9 | `backend/src/auth/tokens.js` | Signing and verifying the session token. |
-| bcryptjs 3 | `backend/src/auth/passwords.js` | Password hashing. Pure JavaScript, so there is no native build step. |
-| tar 7 | `backend/src/security/archive.js` | Archive inspection and extraction. |
+| jsonwebtoken 9 | `backend/src/auth/tokens.js` | `HS256` JWT signing and verification. |
+| Node `crypto.scrypt` (+ `bcryptjs` 3) | `backend/src/auth/passwords.js` | Non-blocking async password hashing with transparent legacy bcrypt migration. |
+| tar 8 | `backend/src/security/archive.js` | Pull-based archive inspection and extraction. |
 | diff 8 | `backend/src/patch/apply.js` | Parsing and applying unified diffs. |
 | dotenv 16 | `backend/src/config.js` | Loading `backend/.env`. |
 | @google/genai 1.30 | `backend/src/agent/provider.js` | The live model client. |
 | React 18 | `frontend/src` | The UI. |
-| React Router 6 | `frontend/src/App.jsx` | Routing and the protected-route wrapper. |
+| React Router 7 | `frontend/src/App.jsx` | Routing and the protected-route wrapper. |
 | TanStack Query 5 | `frontend/src` | Server state, cache invalidation and the session bootstrap. |
-| Vite 5 | `frontend/` | The dev server, the build and the test environment. |
-| Vitest 2 | both packages | The test runner. |
+| Vite 8 | `frontend/` | The dev server, the build and the test environment. |
+| Vitest 5 | both packages | The test runner. |
 | Testing Library 6 + jest-dom | `frontend/src/__tests__/` | Component and application tests. |
 | jsdom 25 | `frontend/` | The browser environment for the frontend tests. |
 | supertest 7 | `backend/test/` | Driving the real Express app in tests. |
