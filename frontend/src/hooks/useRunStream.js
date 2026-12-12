@@ -13,12 +13,12 @@ import { useEffect, useRef } from 'react';
 import { streamUrl } from '../api/client.js';
 import { SSE_EVENT_TYPES } from '../constants.js';
 
-export function useRunStream(runId, onEvent) {
+export function useRunStream(runId, onEvent, { enabled = true } = {}) {
   const handler = useRef(onEvent);
   handler.current = onEvent;
 
   useEffect(() => {
-    if (!runId) return undefined;
+    if (!runId || !enabled) return undefined;
 
     const source = new EventSource(streamUrl(runId), { withCredentials: true });
 
@@ -47,7 +47,7 @@ export function useRunStream(runId, onEvent) {
       }
       source.close();
     };
-  }, [runId]);
+  }, [runId, enabled]);
 }
 
 export default useRunStream;

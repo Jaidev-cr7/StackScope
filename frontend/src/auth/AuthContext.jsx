@@ -35,15 +35,21 @@ export function AuthProvider({ children }) {
     staleTime: 60_000,
   });
 
+  const clearUserCaches = useCallback(() => {
+    // Remove every cached query except the active session observer so no
+    // previous account's runs, repositories, or system state can leak across
+    // account switches or session expiry.
+    queryClient.removeQueries({
+      predicate: (query) => query.queryKey[0] !== SESSION_QUERY_KEY[0],
+    });
+  }, [queryClient]);
+
   const setUser = useCallback(
     (user) => {
+      clearUserCaches();
       queryClient.setQueryData(SESSION_QUERY_KEY, user);
-      // Runs are scoped to the user; never show the previous account's data.
-      queryClient.removeQueries({ queryKey: ['runs'] });
-      queryClient.removeQueries({ queryKey: ['run'] });
-      queryClient.removeQueries({ queryKey: ['system'] });
     },
-    [queryClient],
+    [clearUserCaches, queryClient],
   );
 
   // A 401 anywhere in the app means the session died: drop the user and send
@@ -51,6 +57,7 @@ export function AuthProvider({ children }) {
   // bounce back to a login form they never left.
   useEffect(() => {
     return onUnauthorized(() => {
+      clearUserCaches();
       queryClient.setQueryData(SESSION_QUERY_KEY, null);
       const onAuthScreen =
         location.pathname === '/login' || location.pathname === '/register';
@@ -61,7 +68,7 @@ export function AuthProvider({ children }) {
         });
       }
     });
-  }, [navigate, location.pathname, location.search, queryClient]);
+  }, [clearUserCaches, navigate, location.pathname, location.search, queryClient]);
 
   const login = useCallback(
     async ({ email, password }) => {
@@ -87,10 +94,9 @@ export function AuthProvider({ children }) {
     } finally {
       // The cookie is cleared server-side; either way the local session ends.
       setUser(null);
-      queryClient.clear();
       navigate('/login', { replace: true });
     }
-  }, [navigate, queryClient, setUser]);
+  }, [navigate, setUser]);
 
   const value = useMemo(
     () => ({

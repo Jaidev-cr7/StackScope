@@ -32,7 +32,7 @@ function NewInvestigation({ fixtures, fixturesLoading, fixturesError, onCreated,
   // The URL is checked here as well as on the server, so the user finds out
   // that a URL is malformed before a request is sent. The server still
   // validates it - a client-side check is a convenience, never a control.
-  const urlProblem = runUrl && !parseRunUrl(runUrl) ? 'That is not a GitHub Actions run URL.' : null;
+  const urlProblem = runUrl && !parseRunUrl(runUrl, githubOrigins) ? 'That is not a GitHub Actions run URL.' : null;
   const canSubmit =
     source === 'fixture' ? Boolean(fixtureId) : source === 'repository' ? true : Boolean(runUrl) && !urlProblem;
 

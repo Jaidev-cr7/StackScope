@@ -49,6 +49,15 @@ describe('parseRunUrl', () => {
   it('does not accept a run id that is not a number', () => {
     expect(parseRunUrl('https://github.com/acme/widgets/actions/runs/abc')).toBeNull();
   });
+
+  it('accepts configured GitHub Enterprise run URLs and rejects unconfigured origins', () => {
+    expect(
+      parseRunUrl('https://ghe.internal.example/acme/widgets/actions/runs/98765', ['https://ghe.internal.example']),
+    ).toEqual({ owner: 'acme', repo: 'widgets', workflowRunId: '98765' });
+    expect(
+      parseRunUrl('https://evil.example/acme/widgets/actions/runs/98765', ['https://ghe.internal.example']),
+    ).toBeNull();
+  });
 });
 
 describe('the vocabulary', () => {

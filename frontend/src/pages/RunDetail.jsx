@@ -8,11 +8,12 @@
 //     accepted or rejected, so a reader can see the backend checked it.
 //   - The log is rendered as text, never as HTML: it is someone else's CI
 //     output and it is untrusted input.
-import { useCallback } from 'react';
+import { useCallback, useEffect, useRef } from 'react';
 import { Link, useParams } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 
 import { api } from '../api/client.js';
+import { TERMINAL_RUN_STATES, RUN_MUTATING_EVENTS } from '../constants.js';
 import StatusBadge from '../components/StatusBadge.jsx';
 import VerificationBadge from '../components/VerificationBadge.jsx';
 import DiffView from '../components/DiffView.jsx';
@@ -44,9 +45,11 @@ function Evidence({ diagnosis }) {
   return (
     <div className="evidence">
       {citations.map((citation, index) => {
-        const verdict = evidence?.results?.find(
-          (result) => result.file === citation.file && result.line === citation.line,
-        );
+        const verdict =
+          evidence?.results?.[index] ??
+          evidence?.results?.find(
+            (result) => result.file === citation.file && result.line === citation.line,
+          );
         const supported = verdict?.status === 'SUPPORTED';
         return (
           <div className="evidence__item" key={`${citation.file}-${citation.line}-${index}`}>
@@ -135,15 +138,45 @@ export default function RunDetail() {
 
   const runQuery = useQuery({
     queryKey: ['run', runId],
-    queryFn: () => api.get(`/runs/${runId}`),
+    queryFn: () => api.get(`/runs/${encodeURIComponent(runId)}`),
     enabled: Boolean(runId),
   });
 
-  // The stream tells us *that* something changed; the refetch decides what.
+  const lastSeqRef = useRef(0);
+  useEffect(() => {
+    lastSeqRef.current = 0;
+  }, [runId]);
+
+  const currentRun = runQuery.data?.run ?? null;
+  const currentValidationPending = Boolean(currentRun && ['PENDING', 'RUNNING'].includes(currentRun.validation));
+  const streamEnabled = Boolean(
+    runId &&
+      currentRun &&
+      (!TERMINAL_RUN_STATES.includes(currentRun.state) || currentValidationPending),
+  );
+
   const refresh = useCallback(() => {
     return queryClient.invalidateQueries({ queryKey: ['run', runId] });
   }, [queryClient, runId]);
-  useRunStream(runId, refresh);
+
+  // The stream tells us *that* something changed; only invalidate on new
+  // mutating events so replays and transient stream errors do not cause
+  // redundant refetches.
+  const handleStreamEvent = useCallback(
+    (event) => {
+      if (!event || event.type === 'stream.error') return;
+      const seq = Number(event.payload?.seq ?? 0);
+      if (seq > 0) {
+        if (seq <= lastSeqRef.current) return;
+        lastSeqRef.current = seq;
+      }
+      if (RUN_MUTATING_EVENTS.includes(event.type)) {
+        refresh();
+      }
+    },
+    [refresh],
+  );
+  useRunStream(runId, handleStreamEvent, { enabled: streamEnabled });
 
   if (runQuery.isLoading) {
     return (

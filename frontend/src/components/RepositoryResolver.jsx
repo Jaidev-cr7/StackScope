@@ -271,9 +271,11 @@ export default function RepositoryResolver({ onCreated, repository, githubOrigin
                 <button type="button" className="btn btn--ghost" key={target}
                   disabled={start.isPending || resolve.isPending}
                   onClick={() => {
-                    setPage(target);
                     setAllowExecution(false);
-                    resolve.mutate({ url: link.trim(), page: target });
+                    resolve.mutate(
+                      { url: link.trim(), page: target },
+                      { onSuccess: () => setPage(target) },
+                    );
                   }}>
                   {target < page ? 'Previous runs' : 'Older runs'}
                 </button>

@@ -32,7 +32,7 @@ export const RUN_STATES = Object.freeze([
   'CANCELLED',
 ]);
 
-export const TERMINAL_RUN_STATES = Object.freeze(['COMPLETED', 'FAILED', 'CANCELLED']);
+export const TERMINAL_RUN_STATES = Object.freeze(['COMPLETED', 'FAILED', 'CANCELLED', 'TRACKING_EXPIRED']);
 
 /** The only three verification statuses the backend may report. */
 export const VERIFICATION_STATUSES = Object.freeze(['VERIFIED', 'APPLIES_CLEANLY', 'UNVERIFIED']);
@@ -52,6 +52,7 @@ export const SSE_EVENT_TYPES = Object.freeze([
   'patch.ready',
   'verification.started',
   'verification.result',
+  'dependency.setup',
   'run.completed',
   'log',
   'tracking.updated',
@@ -66,6 +67,7 @@ export const RUN_MUTATING_EVENTS = Object.freeze([
   'run.cancelled',
   'agent.diagnosis',
   'patch.ready',
+  'dependency.setup',
   'verification.result',
   'tracking.updated',
   'log.ready',
@@ -75,10 +77,25 @@ export const RUN_MUTATING_EVENTS = Object.freeze([
 export const RUN_URL_PATTERN =
   /^https:\/\/github\.com\/([^/\s]+)\/([^/\s]+)\/actions\/runs\/(\d+)(?:[/?#]\S*)?$/;
 
-export function parseRunUrl(value) {
-  const match = RUN_URL_PATTERN.exec((value ?? '').trim());
-  if (!match) return null;
-  return { owner: match[1], repo: match[2], workflowRunId: match[3] };
+export function parseRunUrl(value, origins = []) {
+  const trimmed = (value ?? '').trim();
+  const match = RUN_URL_PATTERN.exec(trimmed);
+  if (match) return { owner: match[1], repo: match[2], workflowRunId: match[3] };
+  if (!trimmed || !origins?.length) return null;
+  try {
+    const url = new URL(trimmed);
+    const allowedOrigins = new Set(
+      [...PUBLIC_REPOSITORY_ORIGINS, ...origins].map((o) => {
+        try { return new URL(o).origin; } catch { return ''; }
+      }).filter(Boolean),
+    );
+    if (!allowedOrigins.has(url.origin)) return null;
+    const pathMatch = /^\/([^/\s]+)\/([^/\s]+)\/actions\/runs\/(\d+)(?:\/jobs\/\d+)?\/?$/.exec(url.pathname);
+    if (!pathMatch) return null;
+    return { owner: pathMatch[1], repo: pathMatch[2], workflowRunId: pathMatch[3] };
+  } catch {
+    return null;
+  }
 }
 
 /**

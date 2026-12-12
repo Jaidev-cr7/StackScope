@@ -173,7 +173,6 @@ export default function DiffView({ diff, emptyMessage = 'No patch was produced.'
             <div className="diff__hunk" key={`${hunk.header}-${hunkIndex}`}>
               <div className="diff__hunk-header">
                 {hunk.header}
-                {hunk.heading ? ` ${hunk.heading}` : ''}
               </div>
               <div className="diff__lines">
                 {hunk.rows.map((row, rowIndex) => (
