@@ -123,3 +123,15 @@ docker-compose.local.yaml
 *.tgz
 .vitest/
 .nyc_output/
+
+# JVM sandbox artifacts: the per-run Maven repository the dependency
+# provisioning step fills, Maven/Gradle build output and compiled classes.
+.stackscope-deps/
+.m2/
+target/
+*.class
+*.hprof
+
+# Locally captured screenshots and browser-test output.
+/screenshots/
+/.playwright/
