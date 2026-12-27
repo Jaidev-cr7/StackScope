@@ -152,8 +152,8 @@ const ERROR_SIGNALS = [
   { re: /^##\[error\]/i, weight: 90, kind: 'gh-annotation' },
   { re: /^\s*[ℹ]\s+fail\s+[1-9]/, weight: 90, kind: 'test-summary' },
   { re: /^\s*[ℹ]\s+tests?\s+\d+/, weight: 55, kind: 'test-summary' },
-  { re: /^\s*(?:Tests?:\s+\d+ failed|Tests? failed:)/i, weight: 85, kind: 'test-summary' },
-  { re: /\b\d+ (?:tests? )?failures?\b|\b\d+ (?:tests? )?errors?\b/i, weight: 85, kind: 'test-summary' },
+  { re: /^\s*(?:Tests?:\s+[1-9]\d* failed|Tests? failed:)/i, weight: 85, kind: 'test-summary' },
+  { re: /\b[1-9]\d* (?:tests? )?failures?\b|\b[1-9]\d* (?:tests? )?errors?\b/i, weight: 85, kind: 'test-summary' },
   { re: /^\s*\[error\]|^\s*\[ERROR\]|^error:/i, weight: 80, kind: 'log-error' },
   { re: /^\s*[EW]:\s|\bBUILD FAILURE\b|compilation failed/i, weight: 95, kind: 'compiler-error' },
   { re: /\bnpm ERR!|error TS\d+|\b[Ee]rror:\s+[^\r\n]{0,200}\.java\b/i, weight: 90, kind: 'tool-error' },
@@ -184,22 +184,35 @@ export function scoreLine(line) {
  * an earlier window so the output does not repeat itself.
  */
 export function contextWindows(candidates, lines, { context = LIMITS.CONTEXT_LINES, maxLines = LIMITS.MAX_ERROR_LINES } = {}) {
-  const taken = new Set();
-  const kept = [];
+  const ranges = [];
+  let budgeted = 0;
   for (const candidate of candidates) {
-    if (taken.size >= maxLines) break;
+    if (budgeted >= maxLines) break;
     const start = Math.max(0, candidate.index - context);
     const end = Math.min(lines.length - 1, candidate.index + context);
-    let added = 0;
-    for (let i = start; i <= end; i += 1) {
-      if (!taken.has(i)) {
-        taken.add(i);
-        added += 1;
-      }
-    }
-    if (added > 0) kept.push(lines.slice(start, end + 1).join('\n'));
+    ranges.push([start, end]);
+    budgeted += end - start + 1;
   }
-  return kept.join('\n');
+  if (ranges.length === 0) return '';
+  ranges.sort((a, b) => a[0] - b[0]);
+  const merged = [ranges[0]];
+  for (let i = 1; i < ranges.length; i += 1) {
+    const prev = merged[merged.length - 1];
+    if (ranges[i][0] <= prev[1] + 1) {
+      prev[1] = Math.max(prev[1], ranges[i][1]);
+    } else {
+      merged.push(ranges[i]);
+    }
+  }
+  const out = [];
+  let emitted = 0;
+  for (const [start, end] of merged) {
+    for (let i = start; i <= end && emitted < maxLines; i += 1) {
+      out.push(lines[i]);
+      emitted += 1;
+    }
+  }
+  return out.join('\n');
 }
 
 /**

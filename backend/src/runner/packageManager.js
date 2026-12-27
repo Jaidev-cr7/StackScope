@@ -83,7 +83,7 @@ function yarnFamily(version) {
  * @param {object} [ctx.manifest]     the parsed package.json
  * @returns {{families: string[], lockfiles: string[], conflicts: string[]}}
  */
-export function detectPackageManagers({ files = [], manifest = null, yarnLock = null } = {}) {
+export function detectPackageManagers({ files = [], manifest = null, yarnLock = null, yarnrc = null } = {}) {
   const set = new Set(files.map((entry) => String(entry).replace(/\\/g, '/')));
 
   // The lockfiles that are present, by the manager that owns them.
@@ -93,6 +93,17 @@ export function detectPackageManagers({ files = [], manifest = null, yarnLock = 
   if (set.has('pnpm-lock.yaml')) lockfiles.push('pnpm');
 
   const hasBerryConfig = set.has('.yarnrc.yml');
+  const hasYarnPluginsDir =
+    set.has('.yarn/plugins') ||
+    [...set].some(
+      (entry) =>
+        entry.startsWith('.yarn/plugins/') ||
+        entry.endsWith('/.yarn/plugins') ||
+        entry.includes('/.yarn/plugins/'),
+    );
+  const hasYarnrcPlugins = /^\s*plugins\s*:/m.test(String(yarnrc ?? ''));
+  const hasUnsafeYarnPlugins = hasYarnPluginsDir || hasYarnrcPlugins;
+
   const lockText = String(yarnLock ?? '');
   let yarnLockFamily = null;
   if (/^__metadata:\s*$/m.test(lockText)) yarnLockFamily = PACKAGE_MANAGERS.YARN_BERRY;
@@ -109,6 +120,12 @@ export function detectPackageManagers({ files = [], manifest = null, yarnLock = 
     conflicts.push(
       `the checkout has more than one lockfile (${lockfiles.map(labelFor).join(', ')}), ` +
         'so the package manager it uses cannot be determined',
+    );
+  }
+  if (hasUnsafeYarnPlugins) {
+    conflicts.push(
+      'the checkout configures Yarn Berry plugins (.yarn/plugins or .yarnrc.yml plugins), ' +
+        'which cannot be executed safely during dependency provisioning',
     );
   }
 
@@ -142,6 +159,7 @@ export function detectPackageManagers({ files = [], manifest = null, yarnLock = 
     declaredFamily,
     lockfileFamily,
     hasBerryConfig,
+    hasUnsafeYarnPlugins,
     // A manifest with no lockfile at all is an npm project: `npm install`
     // works without a lockfile, and nothing else does.
     families: lockfileFamily
@@ -234,13 +252,13 @@ export function npmInstallCommand({ hasLockfile }) {
  * @param {object} [ctx.manifest]
  * @returns {object} the resolution
  */
-export function resolvePackageManager({ files = [], manifest = null, yarnLock = null } = {}) {
-  const detected = detectPackageManagers({ files, manifest, yarnLock });
+export function resolvePackageManager({ files = [], manifest = null, yarnLock = null, yarnrc = null } = {}) {
+  const detected = detectPackageManagers({ files, manifest, yarnLock, yarnrc });
 
   if (detected.conflicts.length > 0) {
     return {
       ok: false,
-      code: 'CONFLICTING_LOCKFILES',
+      code: detected.lockfiles.length > 1 ? 'CONFLICTING_LOCKFILES' : 'UNSAFE_YARN_PLUGINS',
       message: detected.conflicts[0],
       family: null,
       version: null,

@@ -29,6 +29,13 @@ const AT_PREFIX = /^\s*at\s+/;
 // runtime gave it - `Timeout._onTimeout`, `Object.<anonymous>`, `fn`.
 const VITEST_FRAME = /^\s*❯\s*(?:(?<fn>[^\s()]+)\s+)?(?<loc>[^\s]+)\s*$/;
 const PYTHON_FRAME = /^\s*File\s+"(?<loc>[^"]+)",\s+line\s+(?<line>\d+)/;
+// Maven/javac/Kotlin/tsc compiler diagnostic lines, e.g.:
+//   [ERROR] /home/runner/work/Repo/Repo/Main.java:[37,71] cannot find symbol
+//   Main.java:37: error: cannot find symbol
+const COMPILER_FRAME =
+  /^\s*(?<prefix>\[ERROR\]\s+)?(?<loc>[^\s:()[\]]{1,512}\.(?:java|kt|kts|ts|tsx|js|jsx|go|rs|c|cc|cpp|h|hpp)):\[?(?<line>\d{1,7})(?:[,:](?<column>\d{1,6}))?\]?(?:\s*:\s*|\s+)(?<msg>[^\r\n]{1,300})$/;
+const COMPILER_MSG_RE =
+  /^(?:error\b|cannot find symbol|unresolved reference|incompatible types|package\s+[^\r\n]{1,120}\s+does not exist|illegal\s|';'\s+expected|not a statement|method\s|class\s|variable\s)/i;
 
 // A trailing `path:line[:column]`. The path may itself contain colons
 // (`node:internal/x.js`, `C:/y.js`), so the line/column suffix is anchored.
@@ -42,7 +49,7 @@ const LOCATION_RE = /^(?<path>.+?):(?<line>\d+)(?::(?<column>\d+))?$/;
 // matter: a header that does not match is a failure the analyser cannot
 // describe at all.
 const ERROR_HEADER_RE =
-  /^\s*(?<name>(?:[A-Za-z_$][\w$.]*)?(?:Error|Exception|Failure|Fault|Warning))\s*(?:\[(?<code>[A-Z0-9_]+)\])?\s*:\s*(?<message>.*)$/;
+  /^\s*(?<name>(?:[A-Za-z_$][\w$.]*)?(?:Error|Exception|Failure|Fault))\s*(?:\[(?<code>[A-Z0-9_]+)\])?\s*:\s*(?<message>.*)$/;
 
 // Node prints a wrapped error's cause on its own line:
 //     [cause]: Error: connect ECONNREFUSED 127.0.0.1:45999
@@ -138,6 +145,16 @@ export function parseFrameLine(line) {
     };
   }
 
+  const compiler = line.match(COMPILER_FRAME);
+  if (compiler && (compiler.groups.prefix || COMPILER_MSG_RE.test(compiler.groups.msg.trim()))) {
+    return {
+      functionName: null,
+      file: compiler.groups.loc,
+      line: Number.parseInt(compiler.groups.line, 10) || null,
+      column: Number.parseInt(compiler.groups.column ?? '0', 10) || null,
+    };
+  }
+
   if (!AT_PREFIX.test(line)) return null;
   const rest = line.replace(AT_PREFIX, '').trim();
 
@@ -190,10 +207,10 @@ const CATEGORY_RULES = [
   { category: FAILURE_CATEGORIES.COMPILE_ERROR, re: /error TS\d+|error:\s*(?:cannot find symbol|package [^\r\n]{1,120} does not exist)|\.java:\s*\[?\d+[,\]]*\s*(?:error|cannot find symbol)|\.(?:kt|kts):\d+:\d+\s+\w|Unresolved reference|cannot find symbol/i },
   { category: FAILURE_CATEGORIES.LINT_FAILURE, re: /\b(?:eslint|ruff|flake8|golangci-lint)\b[^\r\n]{0,200}\berror\b|✖ \d+ problems/i },
   { category: FAILURE_CATEGORIES.TIMEOUT, re: /\b(?:timed? ?out|timeout)\b[^\r\n]{0,200}\b(?:after \d+ ?ms|exceeded)\b/i },
-  { category: FAILURE_CATEGORIES.ENVIRONMENT, re: /ECONNREFUSED|ETIMEDOUT|ECONNRESET|EHOSTUNREACH|fetch failed|ENOTFOUND|EACCES|permission denied|getaddrinfo|Cannot connect|Killed\b|out of memory|OOM/i },
+  { category: FAILURE_CATEGORIES.ENVIRONMENT, re: /ECONNREFUSED|ETIMEDOUT|ECONNRESET|EHOSTUNREACH|fetch failed|ENOTFOUND|EACCES|permission denied|getaddrinfo|Cannot connect|Killed\b|out of memory|\bOOM\b/i },
   { category: FAILURE_CATEGORIES.BUILD_FAILURE, re: /BUILD FAILURE|Gradle build failed|ninja: build stopped|Makefile[^\r\n]{0,120}Error|error: build failed/i },
   { category: FAILURE_CATEGORIES.TEST_ASSERTION, re: /AssertionError|assertion failed|expect\(|expected [^\r\n]{0,200} (?:to|but)|Expected values to be strictly equal/i },
-  { category: FAILURE_CATEGORIES.RUNTIME_ERROR, re: /TypeError|ReferenceError|RangeError|\bError\b/ },
+  { category: FAILURE_CATEGORIES.RUNTIME_ERROR, re: /TypeError|ReferenceError|RangeError|EvalError|URIError|\b(?:[A-Za-z_$][\w$.]*)?Error\s*(?:\[|:)/ },
 ];
 
 export function classifyFailure(text) {
@@ -214,6 +231,12 @@ function extractErrorHeader(lines) {
     if (!line.trim()) continue;
     const match = line.match(ERROR_HEADER_RE);
     if (!match) continue;
+    // Jansi logs a non-fatal UnsatisfiedLinkError to stderr when /tmp is
+    // mounted noexec (as in hardened containers). Skip it so it never shadows
+    // the real compiler or test failure in the build output.
+    if (match.groups.name === 'java.lang.UnsatisfiedLinkError' && /libjansi/i.test(match.groups.message)) {
+      continue;
+    }
     const messageParts = [match.groups.message.trim()];
     let j = i + 1;
     while (j < lines.length && j < i + 6) {
@@ -234,6 +257,30 @@ function extractErrorHeader(lines) {
       code: match.groups.code ?? null,
       message: messageParts.join('\n').trim(),
       cause: extractCause(lines, i),
+      index: i,
+    };
+  }
+  // Fallback: compiler diagnostic lines (Maven/javac/Kotlin/tsc) that carry
+  // the error message directly on the file:line diagnostic without a
+  // `FooError:` header.
+  for (let i = 0; i < lines.length; i += 1) {
+    const compiler = lines[i].match(COMPILER_FRAME);
+    if (!compiler) continue;
+    const msg = compiler.groups.msg.trim();
+    if (!compiler.groups.prefix && !COMPILER_MSG_RE.test(msg)) continue;
+    const parts = [msg];
+    for (let j = i + 1; j < lines.length && j < i + 5; j += 1) {
+      const next = lines[j].replace(/^\s*\[ERROR\]\s*/, '').trim();
+      if (!next || COMPILER_FRAME.test(lines[j]) || next.startsWith('-> [Help')) break;
+      if (/^(?:symbol|location|found|required)\s*:/i.test(next)) {
+        parts.push(next);
+      }
+    }
+    return {
+      name: 'CompileError',
+      code: null,
+      message: parts.join(' — '),
+      cause: null,
       index: i,
     };
   }
@@ -352,7 +399,18 @@ export function analyzeFailure(rawLog, { roots = [] } = {}) {
   // undefined (reading 'port')`.
   const signature = buildSignature(errorName, message, frames, header?.cause ?? null);
 
-  const category = classifyFailure(text);
+  // Classify primarily from the extracted error header (and its wrapped cause)
+  // so passing test names, setup warnings, or cascading teardown errors do not
+  // overshadow the actual failing exception. Fall back to the full log only
+  // when no error header matched a known category.
+  // Preserve `Name [CODE]: message` syntax so header-first rules matching
+  // `Error:` or `[CODE]` evaluate accurately without falling back to full-log
+  // noise (e.g., passing tests mentioning `ECONNREFUSED`).
+  const headerText = header
+    ? `${header.name}${header.code ? ` [${header.code}]` : ''}: ${header.message ?? ''}${header.cause ? ` ${header.cause}` : ''}`
+    : '';
+  const headerCategory = headerText ? classifyFailure(headerText) : FAILURE_CATEGORIES.UNKNOWN;
+  const category = headerCategory !== FAILURE_CATEGORIES.UNKNOWN ? headerCategory : classifyFailure(text);
 
   return {
     errorName,
@@ -369,7 +427,7 @@ export function analyzeFailure(rawLog, { roots = [] } = {}) {
     suspectedLine: firstRepoFrame?.line ?? fallbackLocation?.line ?? null,
     evidenceSource: firstRepoFrame ? 'stack-frame' : fallbackLocation ? 'file-reference' : 'none',
     failingTests,
-    failedStep: findFailedStep(lines),
+    failedStep: findFailedStep(lines, header?.index ?? null),
     summaryLine: summaryLineFor(lines, errorName, message),
   };
 }
@@ -384,6 +442,16 @@ function findBareFileReference(lines, errorIndex, roots) {
     const relative = relativizePath(match.groups.path, roots);
     if (relative?.external) continue;
     return { path: relative.path, line: Number.parseInt(match.groups.line, 10) };
+  }
+  // Module-resolution errors (ERR_MODULE_NOT_FOUND) name the importing file
+  // inline in the error header: `Cannot find package 'x' imported from /.../src/slug.js`.
+  const headerLine = lines[errorIndex]?.trim() ?? '';
+  const importedFrom = headerLine.match(/\bimported from\s+(?<path>file:\/\/\/[^\s'"]+|(?:\/|\.{1,2}\/)[^\s'"]+)/);
+  if (importedFrom) {
+    const relative = relativizePath(importedFrom.groups.path, roots);
+    if (relative && !relative.external) {
+      return { path: relative.path, line: null };
+    }
   }
   return null;
 }
@@ -427,12 +495,29 @@ function buildSignature(errorName, message, frames, cause = null) {
   return errorName;
 }
 
-function findFailedStep(lines) {
-  for (let i = lines.length - 1; i >= 0; i -= 1) {
-    const match = lines[i].match(/^##\[group\](.+)$/);
-    if (match) return match[1].trim();
+function findFailedStep(lines, errorIndex = null) {
+  const scanBack = (from) => {
+    for (let i = from; i >= 0; i -= 1) {
+      const match = lines[i].match(/^##\[group\](.+)$/);
+      if (match) return match[1].trim();
+    }
+    return null;
+  };
+
+  if (Number.isInteger(errorIndex) && errorIndex >= 0 && errorIndex < lines.length) {
+    const enclosing = scanBack(errorIndex);
+    if (enclosing) return enclosing;
   }
-  return null;
+
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    if (/^##\[error\]Process completed with exit code [1-9]/.test(lines[i])) {
+      const enclosing = scanBack(i);
+      if (enclosing) return enclosing;
+      break;
+    }
+  }
+
+  return scanBack(lines.length - 1);
 }
 
 function summaryLineFor(lines, errorName, message) {

@@ -277,7 +277,7 @@ export function createEgressProxy({
   server.on('connect', async (request, clientSocket, head) => {
     const target = /^([a-z0-9.-]+):443$/i.exec(request.url ?? '');
     clientSocket.on('error', () => {});
-    if (!target || !tlsOptions || !isAllowedHost(target[1], allowedHosts) || sockets.size >= 64) {
+    if (!target || !tlsOptions || !isAllowedHost(target[1], allowedHosts) || sockets.size >= 256) {
       clientSocket.end('HTTP/1.1 403 Forbidden\r\n\r\n');
       return;
     }

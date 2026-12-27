@@ -18,6 +18,7 @@ import { adapter as vitestAdapter } from './adapters/nodeVitest.js';
 import { adapter as jestAdapter } from './adapters/nodeJest.js';
 import { adapter as nodeTestRunnerAdapter } from './adapters/nodeTestRunner.js';
 import { adapter as npmTestAdapter } from './adapters/nodeNpmTest.js';
+import { adapter as mavenAdapter } from './adapters/javaMaven.js';
 
 /** Every adapter, in no particular order. */
 export const ADAPTERS = Object.freeze([
@@ -25,6 +26,7 @@ export const ADAPTERS = Object.freeze([
   jestAdapter,
   nodeTestRunnerAdapter,
   npmTestAdapter,
+  mavenAdapter,
 ]);
 
 /** Lower priority number wins. */
