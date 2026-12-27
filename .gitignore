@@ -135,3 +135,7 @@ target/
 # Locally captured screenshots and browser-test output.
 /screenshots/
 /.playwright/
+
+# Local deployment overrides (keep generic templates tracked, ignore machine-specific configs)
+deploy/*.local.conf
+deploy/certs/
