@@ -140,7 +140,8 @@ const envSchema = z.object({
   GEMINI_API_KEY: optionalString(),
   LLM_MODEL: optionalString(),
   LLM_FALLBACK_MODEL: optionalString(),
-  LLM_REASONING_LEVEL: z.enum(REASONING_LEVELS).default('low'),
+  LLM_REASONING_LEVEL: z.enum(REASONING_LEVELS).optional(),
+  LLM_THINKING_LEVEL: z.enum(REASONING_LEVELS).optional(),
   LLM_MODE: z.enum(['live', 'replay']).default('replay'),
   // Where recorded model responses are kept. Outside the source tree on
   // purpose: a recording can contain real log text extracted from a private
@@ -185,6 +186,10 @@ const envSchema = z.object({
   SANDBOX_STRICT_ISOLATION: z.string().optional(),
   // The image the runner uses.
   SANDBOX_IMAGE: optionalString(),
+  // The image a Maven build runs in (JDK + Maven), and the image the
+  // dependency egress proxy runs in (it needs Node.js).
+  SANDBOX_JAVA_IMAGE: optionalString(),
+  SANDBOX_PROXY_IMAGE: optionalString(),
   // The package registries a dependency install is allowed to reach.
   SANDBOX_ALLOWED_REGISTRIES: optionalString(),
 
@@ -471,7 +476,7 @@ export const config = Object.freeze({
     apiKey: env.GEMINI_API_KEY || '',
     model: env.LLM_MODEL || 'gemini-3.5-flash-lite',
     fallbackModel: env.LLM_FALLBACK_MODEL || '',
-    reasoningLevel: env.LLM_REASONING_LEVEL,
+    reasoningLevel: env.LLM_REASONING_LEVEL ?? env.LLM_THINKING_LEVEL ?? (env.LLM_MODE === 'live' ? 'high' : 'low'),
     cacheDir: env.LLM_CACHE_DIR
       ? path.resolve(repoRoot, env.LLM_CACHE_DIR)
       : path.join(repoRoot, '.cache', 'llm'),
@@ -505,6 +510,8 @@ export const config = Object.freeze({
      */
     strictIsolation: boolish(env.SANDBOX_STRICT_ISOLATION, false),
     image: env.SANDBOX_IMAGE || 'node:22-bookworm-slim',
+    javaImage: env.SANDBOX_JAVA_IMAGE || 'maven:3.9-eclipse-temurin-21',
+    proxyImage: env.SANDBOX_PROXY_IMAGE || env.SANDBOX_IMAGE || 'node:22-bookworm-slim',
     /**
      * The package registries a dependency install may reach.
      */

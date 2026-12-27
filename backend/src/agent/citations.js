@@ -17,7 +17,13 @@
 // evidence-backed. The validator never trusts the caller's paths: every one of
 // them is resolved and re-checked against the checkout root.
 import path from 'node:path';
-import { readTextFileInside, PathViolationError } from '../security/paths.js';
+import {
+  readTextFileInside,
+  PathViolationError,
+  isSecretPath,
+  isBinaryPath,
+  isExcludedPath,
+} from '../security/paths.js';
 
 export const CITATION_STATUSES = Object.freeze(['SUPPORTED', 'WRONG_LINE', 'WRONG_QUOTE', 'MISSING_FILE', 'OUTSIDE_CHECKOUT', 'BLANK_LINE']);
 
@@ -46,9 +52,16 @@ export async function validateCitation(citation, { checkoutRoot }) {
     return base('MISSING_FILE', 'The citation does not name a file and line.', undefined);
   }
 
+  const allowPath = (relative) =>
+    !isSecretPath(relative) && !isBinaryPath(relative) && !isExcludedPath(relative);
+
+  if (!allowPath(rawFile)) {
+    return base('OUTSIDE_CHECKOUT', `The cited file is excluded from repository analysis: ${rawFile}`, undefined);
+  }
+
   let contents;
   try {
-    const result = await readTextFileInside(root, rawFile);
+    const result = await readTextFileInside(root, rawFile, { allowPath });
     contents = result.content;
   } catch (error) {
     if (error instanceof PathViolationError) {
@@ -71,6 +84,22 @@ export async function validateCitation(citation, { checkoutRoot }) {
   const normalizedQuote = quote.trim();
   if (!normalizedQuote) {
     return base('WRONG_QUOTE', 'The citation does not quote anything.', actual);
+  }
+
+  if (normalizedActual.length <= 12) {
+    if (normalizedQuote !== normalizedActual) {
+      return base(
+        'WRONG_QUOTE',
+        `Line ${line} of ${rawFile} is short and must be quoted in full.`,
+        actual,
+      );
+    }
+  } else if (normalizedQuote.length < 6) {
+    return base(
+      'WRONG_QUOTE',
+      `The quote for line ${line} of ${rawFile} is too short to be meaningful.`,
+      actual,
+    );
   }
 
   // A citation may quote a trimmed fragment of the line (the interesting
@@ -108,6 +137,7 @@ export async function validateCitations(citations, { checkoutRoot }) {
   const supported = results.filter((r) => r.status === 'SUPPORTED');
   return {
     supported: supported.length > 0,
+    allSupported: results.length > 0 && supported.length === results.length,
     total: results.length,
     validCount: supported.length,
     results,

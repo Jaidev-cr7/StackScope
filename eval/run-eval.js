@@ -66,7 +66,10 @@ function grade(fixture, expected, result, log) {
   );
   const errorNameOk = analysis.errorName === expected?.errorName;
   const expectedCategory = EXPECTED_CATEGORY[expected?.kind];
-  const categoryOk = expectedCategory ? analysis.category === expectedCategory : null;
+  const categoryOk = expectedCategory ? analysis.category === expectedCategory : false;
+  const fileOk = expected?.firstFrameFile
+    ? analysis.suspectedFile === expected.firstFrameFile
+    : true;
 
   return {
     id: fixture.id,
@@ -80,8 +83,10 @@ function grade(fixture, expected, result, log) {
     expectedCategory: expectedCategory ?? null,
     categoryOk,
     suspectedFile: analysis.suspectedFile,
+    expectedFile: expected?.firstFrameFile ?? null,
+    fileOk,
     evidenceSource: analysis.evidenceSource,
-    passing: signatureOk && errorNameOk && categoryOk !== false,
+    passing: signatureOk && errorNameOk && categoryOk === true && fileOk,
   };
 }
 
@@ -113,7 +118,8 @@ async function main() {
       const details = [
         `signature ${entry.signatureOk ? 'ok' : `expected "${expected[entry.id]?.signatureMustContain}"`}`,
         `error ${entry.errorNameOk ? 'ok' : `expected ${expected[entry.id]?.errorName}`}`,
-        entry.categoryOk === null ? '' : `category ${entry.categoryOk ? 'ok' : `expected ${entry.expectedCategory}`}`,
+        `category ${entry.categoryOk ? 'ok' : `expected ${entry.expectedCategory ?? 'defined mapping'}`}`,
+        entry.fileOk ? '' : `file expected "${entry.expectedFile}" got "${entry.suspectedFile}"`,
       ].filter(Boolean);
       console.log(`${mark}  ${entry.id.padEnd(28)} ${entry.signature}`);
       if (!entry.passing) console.log(`      ${details.join(' · ')}`);
