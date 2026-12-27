@@ -78,24 +78,11 @@ export const RUN_URL_PATTERN =
   /^https:\/\/github\.com\/([^/\s]+)\/([^/\s]+)\/actions\/runs\/(\d+)(?:[/?#]\S*)?$/;
 
 export function parseRunUrl(value, origins = []) {
-  const trimmed = (value ?? '').trim();
-  const match = RUN_URL_PATTERN.exec(trimmed);
-  if (match) return { owner: match[1], repo: match[2], workflowRunId: match[3] };
-  if (!trimmed || !origins?.length) return null;
-  try {
-    const url = new URL(trimmed);
-    const allowedOrigins = new Set(
-      [...PUBLIC_REPOSITORY_ORIGINS, ...origins].map((o) => {
-        try { return new URL(o).origin; } catch { return ''; }
-      }).filter(Boolean),
-    );
-    if (!allowedOrigins.has(url.origin)) return null;
-    const pathMatch = /^\/([^/\s]+)\/([^/\s]+)\/actions\/runs\/(\d+)(?:\/jobs\/\d+)?\/?$/.exec(url.pathname);
-    if (!pathMatch) return null;
-    return { owner: pathMatch[1], repo: pathMatch[2], workflowRunId: pathMatch[3] };
-  } catch {
-    return null;
-  }
+  const parsed = parseRepositoryUrl(value, origins);
+  if (!parsed || (parsed.kind !== 'run' && parsed.kind !== 'job')) return null;
+  const workflowRunId = parsed.rest?.[0];
+  if (!workflowRunId) return null;
+  return { owner: parsed.owner, repo: parsed.repo, workflowRunId };
 }
 
 /**
@@ -137,8 +124,10 @@ export function parseRepositoryUrl(value, configuredUrls = []) {
   if (url.protocol !== 'https:' || url.username || url.password) return null;
 
   const isRaw = url.origin === 'https://raw.githubusercontent.com';
-  const matchingBase = [...PUBLIC_REPOSITORY_ORIGINS, ...configuredUrls]
-    .find((base) => url.href.startsWith(`${base}/`));
+  const normalizedBases = [...PUBLIC_REPOSITORY_ORIGINS, ...(configuredUrls ?? [])]
+    .filter(Boolean)
+    .map((base) => String(base).replace(/\/+$/, ''));
+  const matchingBase = normalizedBases.find((base) => url.href.startsWith(`${base}/`));
   if (!isRaw && !matchingBase) return null;
   const pathname = matchingBase ? url.href.slice(matchingBase.length).split(/[?#]/, 1)[0] : url.pathname;
   const segments = pathname.split('/').filter(Boolean).map(decodeSegment);

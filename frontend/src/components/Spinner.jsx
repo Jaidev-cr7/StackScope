@@ -21,7 +21,7 @@ export default function Spinner({ label = 'Loading', size = 'md', inline = false
 
 export function LoadingBlock({ label = 'Loading…' }) {
   return (
-    <div className="loading-block" role="status" aria-live="polite">
+    <div className="loading-block">
       <Spinner size="lg" label={label} />
       <span>{label}</span>
     </div>

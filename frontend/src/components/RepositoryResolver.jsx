@@ -13,6 +13,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { api } from '../api/client.js';
 import { Link } from 'react-router-dom';
 import { CLASSIFICATION_META, parseRepositoryUrl } from '../constants.js';
+import Spinner from './Spinner.jsx';
 import { errorMessage, formatDateTime } from '../utils/format.js';
 
 function CandidateBadge({ classification }) {
@@ -21,9 +22,10 @@ function CandidateBadge({ classification }) {
 }
 
 function CandidateRow({ candidate, onSelect, busy }) {
+  const rowId = `candidate-${candidate.runId}-${candidate.jobId ?? 'run'}`;
   return (
     <tr>
-      <td>
+      <td id={rowId}>
         <span className="table__primary">{candidate.workflowName ?? 'Workflow'}</span>
         <span className="table__secondary mono">Run {candidate.runId}{candidate.runNumber != null ? ` · #${candidate.runNumber}` : ''}</span>
         {candidate.jobId && <span className="table__secondary">Job {candidate.jobName ?? candidate.jobId}</span>}
@@ -56,7 +58,8 @@ function CandidateRow({ candidate, onSelect, busy }) {
         {candidate.relevant ? (
           <button
             type="button"
-            className="btn btn--small"
+            className="btn btn--sm"
+            aria-describedby={rowId}
             disabled={busy}
             onClick={() => onSelect(candidate)}
           >
@@ -140,6 +143,8 @@ export default function RepositoryResolver({ onCreated, repository, githubOrigin
               className="input input--mono"
               type="text"
               placeholder="https://github.com/owner/repo"
+              aria-invalid={localProblem ? 'true' : undefined}
+              aria-describedby={localProblem ? 'repository-link-error repository-link-hint' : 'repository-link-hint'}
               value={link}
               disabled={resolve.isPending || start.isPending}
               onChange={(event) => {
@@ -150,8 +155,12 @@ export default function RepositoryResolver({ onCreated, repository, githubOrigin
                 start.reset();
               }}
             />
-            {localProblem ? <p className="field__error">{localProblem}</p> : null}
-            <p className="field__hint">
+            {localProblem ? (
+              <p id="repository-link-error" className="field__error">
+                {localProblem}
+              </p>
+            ) : null}
+            <p id="repository-link-hint" className="field__hint">
               A repository, a workflow run, a job, a pull request, a commit, a branch or a file.
             </p>
           </div>
@@ -166,6 +175,10 @@ export default function RepositoryResolver({ onCreated, repository, githubOrigin
         </div>
       </form>
 
+      {repository && link === repository.htmlUrl && savedRuns.isLoading && !resolve.isSuccess ? (
+        <Spinner label="Loading recent runs" inline />
+      ) : null}
+
       {repository && link === repository.htmlUrl && savedRuns.isError && !resolve.isSuccess ? (
         <p className="field__error" role="alert">{errorMessage(savedRuns.error)}</p>
       ) : null}
@@ -173,7 +186,7 @@ export default function RepositoryResolver({ onCreated, repository, githubOrigin
       {repository && imports.length > 0 ? (
         <div>
           <h3>{repository.fullName} import history</h3>
-          <ul>
+          <ul className="list">
             {imports.filter((entry) => entry.runId).map((entry) => (
               <li key={entry.id}>
                 <Link to={`/runs/${entry.runId}`}>Workflow run {entry.workflowRunId}</Link>
@@ -231,7 +244,9 @@ export default function RepositoryResolver({ onCreated, repository, githubOrigin
 
           {candidates.some((candidate) => candidate.relevant) ? (
             <label className="checkbox">
-              <input type="checkbox" checked={allowExecution}
+              <input
+                type="checkbox"
+                checked={allowExecution}
                 disabled={start.isPending}
                 onChange={(event) => setAllowExecution(event.target.checked)}
               />
@@ -249,13 +264,15 @@ export default function RepositoryResolver({ onCreated, repository, githubOrigin
                     <th scope="col">Branch</th>
                     <th scope="col">Event</th>
                     <th scope="col">When</th>
-                    <th scope="col" />
+                    <th scope="col">
+                      <span className="sr-only">Actions</span>
+                    </th>
                   </tr>
                 </thead>
                 <tbody>
                   {candidates.map((candidate) => (
                     <CandidateRow
-                      key={candidate.runId}
+                      key={`${candidate.runId}-${candidate.jobId ?? 'run'}`}
                       candidate={candidate}
                       onSelect={(chosen) => start.mutate({ url: link.trim(), runId: chosen.runId, page })}
                       busy={start.isPending}
@@ -268,7 +285,10 @@ export default function RepositoryResolver({ onCreated, repository, githubOrigin
           {(page > 1 || resolution.nextPage) && (
             <div className="row">
               {[page > 1 && page - 1, resolution.nextPage].filter(Boolean).map((target) => (
-                <button type="button" className="btn btn--ghost" key={target}
+                <button
+                  type="button"
+                  className="btn btn--ghost"
+                  key={target}
                   disabled={start.isPending || resolve.isPending}
                   onClick={() => {
                     setAllowExecution(false);
@@ -276,7 +296,8 @@ export default function RepositoryResolver({ onCreated, repository, githubOrigin
                       { url: link.trim(), page: target },
                       { onSuccess: () => setPage(target) },
                     );
-                  }}>
+                  }}
+                >
                   {target < page ? 'Previous runs' : 'Older runs'}
                 </button>
               ))}

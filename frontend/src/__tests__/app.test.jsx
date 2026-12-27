@@ -329,4 +329,117 @@ describe('run verification controls', () => {
       { url: `${base}/revalidate`, body: undefined },
     ]);
   });
+
+  it('shows a back link and live indicator for active runs', async () => {
+    stubBackend({
+      '/api/auth/session': () => ({ user: { id: 'u1', email: 'alice@example.com' } }),
+      '/api/runs/run-active': () => ({
+        run: {
+          id: 'run-active',
+          sourceType: 'fixture',
+          sourceRef: '01-logic-bug',
+          state: 'INVESTIGATING',
+          createdAt: '2026-02-03T10:00:00.000Z',
+        },
+      }),
+    });
+
+    renderApp({ route: '/runs/run-active' });
+
+    expect(await screen.findByRole('link', { name: /Back to investigations/ })).toBeInTheDocument();
+    expect(screen.getByText('Live')).toBeInTheDocument();
+  });
+});
+
+describe('registration and accessibility', () => {
+  it('forwards optional invite code on registration', async () => {
+    const { calls } = stubBackend({
+      '/api/auth/session': () => jsonResponse({ error: 'authentication_required' }, { status: 401 }),
+      '/api/auth/register': () => ({ user: { id: 'u2', email: 'bob@example.com' } }),
+      '/api/runs': () => ({ total: 0, runs: [] }),
+      '/api/runs/fixtures': () => ({ fixtures: [] }),
+      '/api/repositories': () => ({ total: 0, repositories: [] }),
+    });
+
+    renderApp({ route: '/register' });
+
+    await screen.findByRole('heading', { name: 'Create an account' });
+    await userEvent.type(screen.getByLabelText('Email'), 'bob@example.com');
+    await userEvent.type(screen.getByLabelText('Password'), 'super-secret-pass');
+    await userEvent.type(screen.getByLabelText('Invite code'), 'INVITE-2026');
+    await userEvent.click(screen.getByRole('button', { name: 'Create account' }));
+
+    await waitFor(() => {
+      const post = calls.find((call) => call.url === '/api/auth/register' && call.init?.method === 'POST');
+      expect(post).toBeDefined();
+      expect(JSON.parse(post.init.body)).toEqual({
+        email: 'bob@example.com',
+        password: 'super-secret-pass',
+        inviteCode: 'INVITE-2026',
+      });
+    });
+  });
+
+  it('supports keyboard navigation across source tabs and dismisses the started banner', async () => {
+    stubBackend({
+      '/api/auth/session': () => ({ user: { id: 'u1', email: 'alice@example.com' } }),
+      '/api/runs/fixtures': () => ({
+        fixtures: [{ id: '01-logic-bug', title: 'Cart total ignores item quantity', kind: 'logic_bug' }],
+      }),
+      '/api/repositories': () => ({ total: 0, repositories: [] }),
+      '/api/runs': (init) => {
+        if (init?.method === 'POST') {
+          return { run: { id: 'run-99', state: 'CREATED', sourceRef: '01-logic-bug' } };
+        }
+        return { total: 0, runs: [] };
+      },
+    });
+
+    renderApp({ route: '/' });
+
+    await screen.findByRole('heading', { name: 'Investigations' });
+    expect(screen.getByRole('link', { name: 'Skip to main content' })).toBeInTheDocument();
+
+    const repoTab = screen.getByRole('tab', { name: 'A GitHub repository' });
+    repoTab.focus();
+    await userEvent.keyboard('{End}');
+    expect(screen.getByRole('tab', { name: 'A fixture' })).toHaveAttribute('aria-selected', 'true');
+
+    await userEvent.selectOptions(await screen.findByLabelText('Fixture to investigate'), '01-logic-bug');
+    await userEvent.click(screen.getByRole('button', { name: 'Start investigation' }));
+
+    expect(await screen.findByRole('link', { name: /View investigation/ })).toHaveAttribute('href', '/runs/run-99');
+    await userEvent.click(screen.getByRole('button', { name: 'Dismiss notice' }));
+    expect(screen.queryByRole('link', { name: /View investigation/ })).not.toBeInTheDocument();
+  });
+
+  it('toggles password visibility on the registration and login forms without breaking labels', async () => {
+    stubBackend({
+      '/api/auth/session': () => jsonResponse({ error: 'authentication_required' }, { status: 401 }),
+    });
+
+    const { unmount } = renderApp({ route: '/register' });
+    await screen.findByRole('heading', { name: 'Create an account' });
+
+    const regPassword = screen.getByLabelText('Password');
+    expect(regPassword).toHaveAttribute('type', 'password');
+    const showBtn = screen.getByRole('button', { name: 'Show password' });
+    expect(showBtn).toHaveAttribute('aria-pressed', 'false');
+
+    await userEvent.click(showBtn);
+    expect(regPassword).toHaveAttribute('type', 'text');
+    const hideBtn = screen.getByRole('button', { name: 'Hide password' });
+    expect(hideBtn).toHaveAttribute('aria-pressed', 'true');
+
+    expect(screen.getByLabelText('Invite code')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Create account' })).toBeInTheDocument();
+    unmount();
+
+    renderApp({ route: '/login' });
+    await screen.findByRole('heading', { name: 'Sign in' });
+    const loginPassword = screen.getByLabelText('Password');
+    expect(loginPassword).toHaveAttribute('type', 'password');
+    await userEvent.click(screen.getByRole('button', { name: 'Show password' }));
+    expect(loginPassword).toHaveAttribute('type', 'text');
+  });
 });

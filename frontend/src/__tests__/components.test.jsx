@@ -6,7 +6,7 @@
 //   1. A widget never derives a verdict. The verification badge renders the
 //      status it is given; it has no code path that could produce "VERIFIED".
 //   2. Untrusted text (a CI log) is rendered as text, never as HTML.
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import { render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 
@@ -75,6 +75,29 @@ describe('DiffView', () => {
     render(<DiffView diff="this is not a diff at all" />);
     expect(screen.getByTestId('diff-raw')).toHaveTextContent('this is not a diff at all');
   });
+
+  it('toggles line wrapping and copies diff text from the toolbar', async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { writeText },
+      configurable: true,
+    });
+
+    render(<DiffView diff={SAMPLE_DIFF} />);
+
+    expect(screen.getByText('1 file')).toBeInTheDocument();
+    const diffEl = screen.getByTestId('diff-view');
+    expect(diffEl).not.toHaveClass('diff--wrap');
+
+    const wrapBtn = screen.getByRole('button', { name: 'Wrap lines' });
+    await userEvent.click(wrapBtn);
+    expect(wrapBtn).toHaveAttribute('aria-pressed', 'true');
+    expect(diffEl).toHaveClass('diff--wrap');
+
+    await userEvent.click(screen.getByRole('button', { name: 'Copy diff' }));
+    expect(writeText).toHaveBeenCalledWith(SAMPLE_DIFF);
+    expect(await screen.findByRole('button', { name: 'Copied' })).toBeInTheDocument();
+  });
 });
 
 describe('LogExcerpt', () => {
@@ -106,6 +129,21 @@ describe('LogExcerpt', () => {
   it('numbers the lines when asked to', () => {
     render(<LogExcerpt text={'a\nb'} showLineNumbers />);
     expect(screen.getByText('1')).toBeInTheDocument();
+  });
+
+  it('filters lines and toggles expanded height from the toolbar', async () => {
+    render(<LogExcerpt text={'alpha ok\nFAIL beta\ngamma ok'} />);
+
+    expect(screen.getByText('3 lines')).toBeInTheDocument();
+    const filterInput = screen.getByLabelText('Filter log lines');
+    await userEvent.type(filterInput, 'FAIL');
+    expect(screen.getByText('1 of 3 lines')).toBeInTheDocument();
+    expect(screen.getByText('FAIL beta')).toBeInTheDocument();
+    expect(screen.queryByText('alpha ok')).not.toBeInTheDocument();
+
+    const expandBtn = screen.getByRole('button', { name: 'Expand height' });
+    await userEvent.click(expandBtn);
+    expect(screen.getByRole('log')).toHaveClass('log--expanded');
   });
 });
 
@@ -169,9 +207,10 @@ describe('Spinner', () => {
     expect(screen.getByRole('status')).toHaveAttribute('aria-label', 'Loading runs');
   });
 
-  it('has a block variant', () => {
+  it('has a block variant with a single status role', () => {
     render(<LoadingBlock label="Loading…" />);
     expect(screen.getByTestId('spinner')).toBeInTheDocument();
+    expect(screen.getAllByRole('status')).toHaveLength(1);
     expect(screen.getByText('Loading…')).toBeInTheDocument();
   });
 });

@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 
 import EmptyState from './EmptyState.jsx';
 import { toLines } from '../utils/format.js';
@@ -22,29 +22,101 @@ export default function LogExcerpt({
   emptyTitle = 'Nothing logged yet',
 }) {
   const [expanded, setExpanded] = useState(false);
+  const [tall, setTall] = useState(false);
+  const [filter, setFilter] = useState('');
+  const [copied, setCopied] = useState(false);
+  const timerRef = useRef(null);
+
+  useEffect(() => {
+    return () => {
+      if (timerRef.current) clearTimeout(timerRef.current);
+    };
+  }, []);
 
   const allLines = useMemo(() => (lines !== undefined ? toLines(lines) : toLines(text)), [lines, text]);
-  const isLong = allLines.length > maxLines;
-  const visible = expanded || !isLong ? allLines : allLines.slice(0, maxLines);
+
+  const indexedLines = useMemo(
+    () => allLines.map((line, index) => ({ line, number: index + 1 })),
+    [allLines],
+  );
+
+  const query = filter.trim().toLowerCase();
+  const matchedLines = useMemo(
+    () => (query ? indexedLines.filter((entry) => entry.line.toLowerCase().includes(query)) : indexedLines),
+    [indexedLines, query],
+  );
 
   if (allLines.length === 0 || (allLines.length === 1 && allLines[0] === '')) {
     return <EmptyState icon="≡" title={emptyTitle} description={emptyMessage} />;
   }
 
+  const isLong = matchedLines.length > maxLines;
+  const visible = expanded || !isLong ? matchedLines : matchedLines.slice(0, maxLines);
+
+  const copyLog = async () => {
+    try {
+      await navigator.clipboard?.writeText(allLines.join('\n'));
+      setCopied(true);
+      if (timerRef.current) clearTimeout(timerRef.current);
+      timerRef.current = setTimeout(() => setCopied(false), 2000);
+    } catch {
+      // Clipboard may be unavailable in restricted contexts; fail silently.
+    }
+  };
+
   return (
     <div data-testid="log-excerpt">
-      {title ? <p className="card__hint">{title}</p> : null}
-      <div className="log" role="log" aria-label={title || 'Log output'}>
-        {visible.map((line, index) => (
-          <div
-            className={`log__line${classifyLine(line)}`}
-            key={`${index}-${line.slice(0, 24)}`}
+      {title ? <p className="card__hint" style={{ marginBottom: 'var(--space-2)' }}>{title}</p> : null}
+
+      <div className="toolbar">
+        <span className="toolbar__summary">
+          {query
+            ? `${matchedLines.length} of ${allLines.length} lines`
+            : `${allLines.length === 1 ? '1 line' : `${allLines.length} lines`}`}
+        </span>
+        <div className="toolbar__actions">
+          <input
+            type="search"
+            className="input input--sm input--mono"
+            placeholder="Filter lines…"
+            aria-label="Filter log lines"
+            value={filter}
+            onChange={(event) => setFilter(event.target.value)}
+          />
+          <button
+            type="button"
+            className="btn btn--ghost btn--sm"
+            aria-pressed={tall}
+            onClick={() => setTall((current) => !current)}
           >
-            {showLineNumbers ? <span className="log__line-number">{index + 1}</span> : null}
-            {line}
-          </div>
-        ))}
+            {tall ? 'Default height' : 'Expand height'}
+          </button>
+          <button type="button" className="btn btn--ghost btn--sm" onClick={copyLog}>
+            {copied ? 'Copied' : 'Copy log'}
+          </button>
+        </div>
       </div>
+
+      <div
+        className={`log${tall ? ' log--expanded' : ''}`}
+        role="log"
+        aria-label={title || 'Log output'}
+      >
+        {visible.length === 0 ? (
+          <div className="log__line log__line--muted">No lines match &ldquo;{filter}&rdquo;.</div>
+        ) : (
+          visible.map(({ line, number }) => (
+            <div
+              className={`log__line${classifyLine(line)}`}
+              key={`${number}-${line.slice(0, 24)}`}
+            >
+              {showLineNumbers ? <span className="log__line-number">{number}</span> : null}
+              {line}
+            </div>
+          ))
+        )}
+      </div>
+
       {isLong ? (
         <p className="card__hint" style={{ marginTop: 'var(--space-2)' }}>
           {expanded ? (
@@ -53,7 +125,7 @@ export default function LogExcerpt({
             </button>
           ) : (
             <button type="button" className="btn btn--ghost btn--sm" onClick={() => setExpanded(true)}>
-              Show all {allLines.length} lines
+              Show all {matchedLines.length} lines
             </button>
           )}
         </p>

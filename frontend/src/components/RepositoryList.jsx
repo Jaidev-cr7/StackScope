@@ -27,14 +27,20 @@ export default function RepositoryList({ onReopen }) {
   });
 
   if (repositories.isLoading) {
-    return <Spinner label="Loading repositories" />;
+    return (
+      <div className="card__body">
+        <Spinner label="Loading repositories" />
+      </div>
+    );
   }
 
   if (repositories.isError) {
     return (
-      <p className="field__error" role="alert">
-        {errorMessage(repositories.error, 'Could not load your repositories.')}
-      </p>
+      <div className="card__body">
+        <p className="field__error" role="alert">
+          {errorMessage(repositories.error, 'Could not load your repositories.')}
+        </p>
+      </div>
     );
   }
 
@@ -52,7 +58,11 @@ export default function RepositoryList({ onReopen }) {
 
   return (
     <div className="table-wrap">
-      {trust.isError ? <p role="alert" className="field__error">{errorMessage(trust.error)}</p> : null}
+      {trust.isError ? (
+        <div className="card__body">
+          <p role="alert" className="field__error">{errorMessage(trust.error)}</p>
+        </div>
+      ) : null}
       <table className="table">
         <thead>
           <tr>
@@ -61,7 +71,9 @@ export default function RepositoryList({ onReopen }) {
             <th scope="col">Default branch</th>
             <th scope="col">Last used</th>
             <th scope="col">Trusted</th>
-            <th scope="col" />
+            <th scope="col">
+              <span className="sr-only">Actions</span>
+            </th>
           </tr>
         </thead>
         <tbody>
@@ -86,6 +98,7 @@ export default function RepositoryList({ onReopen }) {
                 <label className="checkbox checkbox--compact">
                   <input
                     type="checkbox"
+                    aria-label={`Trust ${repository.fullName}`}
                     checked={Boolean(repository.trusted)}
                     disabled={trust.isPending}
                     onChange={(event) =>
@@ -98,7 +111,8 @@ export default function RepositoryList({ onReopen }) {
               <td>
                 <button
                   type="button"
-                  className="btn btn--small"
+                  className="btn btn--sm"
+                  aria-label={`Open ${repository.fullName}`}
                   onClick={() => onReopen?.(repository)}
                 >
                   Open

@@ -80,8 +80,10 @@ export function AuthProvider({ children }) {
   );
 
   const register = useCallback(
-    async ({ email, password }) => {
-      const data = await api.post('/auth/register', { email, password });
+    async ({ email, password, inviteCode }) => {
+      const payload = { email, password };
+      if (inviteCode) payload.inviteCode = inviteCode;
+      const data = await api.post('/auth/register', payload);
       setUser(data?.user ?? null);
       return data?.user ?? null;
     },

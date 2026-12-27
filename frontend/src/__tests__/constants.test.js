@@ -58,6 +58,18 @@ describe('parseRunUrl', () => {
       parseRunUrl('https://evil.example/acme/widgets/actions/runs/98765', ['https://ghe.internal.example']),
     ).toBeNull();
   });
+
+  it('accepts GHE job URLs and path-prefixed GHE URLs via parseRepositoryUrl', () => {
+    expect(
+      parseRunUrl(
+        'https://ghe.internal.example/github/acme/widgets/actions/runs/98765/job/42',
+        ['https://ghe.internal.example/github'],
+      ),
+    ).toEqual({ owner: 'acme', repo: 'widgets', workflowRunId: '98765' });
+    expect(
+      parseRunUrl('https://github.com/acme/widgets/actions/runs/123/job/999'),
+    ).toEqual({ owner: 'acme', repo: 'widgets', workflowRunId: '123' });
+  });
 });
 
 describe('the vocabulary', () => {

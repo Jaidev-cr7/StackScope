@@ -8,7 +8,7 @@
 //     accepted or rejected, so a reader can see the backend checked it.
 //   - The log is rendered as text, never as HTML: it is someone else's CI
 //     output and it is untrusted input.
-import { useCallback, useEffect, useRef } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 
@@ -19,9 +19,9 @@ import VerificationBadge from '../components/VerificationBadge.jsx';
 import DiffView from '../components/DiffView.jsx';
 import LogExcerpt from '../components/LogExcerpt.jsx';
 import EmptyState from '../components/EmptyState.jsx';
-import Spinner from '../components/Spinner.jsx';
+import { LoadingBlock } from '../components/Spinner.jsx';
 import { useRunStream } from '../hooks/useRunStream.js';
-import { displaySource, errorMessage, formatDateTime } from '../utils/format.js';
+import { displaySource, errorMessage, formatDateTime, formatDuration } from '../utils/format.js';
 
 const TIMELINE_MARKERS = {
   ok: 'timeline__marker--done',
@@ -29,6 +29,25 @@ const TIMELINE_MARKERS = {
   failed: 'timeline__marker--failed',
   skipped: 'timeline__marker--skipped',
 };
+
+const STATE_LABELS = {
+  CREATED: 'Created',
+  QUEUED: 'Queued',
+  FETCHING_SOURCE: 'Fetching source',
+  INVESTIGATING: 'Investigating',
+  PATCH_PROPOSED: 'Patch proposed',
+  VALIDATING: 'Validating',
+  COMPLETED: 'Completed',
+  FAILED: 'Failed',
+  TRACKING: 'Tracking workflow',
+  TRACKING_EXPIRED: 'Tracking expired',
+  CANCELLED: 'Cancelled',
+};
+
+function formatStateLabel(state) {
+  if (!state) return '—';
+  return STATE_LABELS[state] ?? state.replace(/_/g, ' ').toLowerCase();
+}
 
 function Evidence({ diagnosis }) {
   const citations = diagnosis?.citations ?? [];
@@ -84,18 +103,18 @@ function VerificationControls({ run, patch, refresh }) {
     patch?.evidence?.testsModified || run.testsModifiedAcknowledged;
 
   return (
-    <>
-      <label>
+    <div className="stack stack--tight">
+      <label className="checkbox">
         <input
           type="checkbox"
           checked={Boolean(run.executionConsent)}
           disabled={pending}
           onChange={(event) => update.mutate({ action: 'execution-consent', body: { allow: event.target.checked } })}
         />
-        {' '}Allow this run to execute repository code in the sandbox
+        <span>Allow this run to execute repository code in the sandbox</span>
       </label>
       {testChange && (
-        <label>
+        <label className="checkbox">
           <input
             type="checkbox"
             checked={Boolean(run.testsModifiedAcknowledged)}
@@ -104,30 +123,47 @@ function VerificationControls({ run, patch, refresh }) {
               action: 'acknowledgements', body: { testsModified: event.target.checked },
             })}
           />
-          {' '}Acknowledge that this patch changes tests
+          <span>Acknowledge that this patch changes tests</span>
         </label>
       )}
-      <button
-        type="button"
-        className="btn btn--ghost"
-        disabled={pending}
-        onClick={() => update.mutate({ action: 'revalidate' })}
-      >
-        Verify patch again
-      </button>
-      {update.isError && <p className="field__error" role="alert">{errorMessage(update.error, 'Could not update verification.')}</p>}
-    </>
+      <div>
+        <button
+          type="button"
+          className="btn btn--ghost"
+          disabled={pending}
+          onClick={() => update.mutate({ action: 'revalidate' })}
+        >
+          Verify patch again
+        </button>
+      </div>
+      {update.isError && (
+        <p className="field__error" role="alert">
+          {errorMessage(update.error, 'Could not update verification.')}
+        </p>
+      )}
+    </div>
   );
 }
 
 function TestResult({ title, result }) {
   if (!result) return null;
+  const exitSummary = result.timedOut
+    ? 'timed out'
+    : result.exitCode == null
+      ? 'no exit code'
+      : `exit ${result.exitCode}`;
   return (
-    <details>
-      <summary>{title} · {result.timedOut ? 'timed out' : result.exitCode == null ? 'no exit code' : `exit ${result.exitCode}`}</summary>
-      <p className="mono">{result.command} · {result.durationMs} ms</p>
-      {result.infrastructureError && <p className="field__error">{result.infrastructureError}</p>}
-      <LogExcerpt text={[result.stdout, result.stderr].filter(Boolean).join('\n')} emptyMessage="No process output." />
+    <details className="test-result">
+      <summary>
+        <span>{title} · {exitSummary}</span>
+      </summary>
+      <div className="test-result__body">
+        <p className="mono test-result__cmd">
+          {result.command} · {formatDuration(result.durationMs)}
+        </p>
+        {result.infrastructureError && <p className="field__error">{result.infrastructureError}</p>}
+        <LogExcerpt text={[result.stdout, result.stderr].filter(Boolean).join('\n')} emptyMessage="No process output." />
+      </div>
     </details>
   );
 }
@@ -135,6 +171,7 @@ function TestResult({ title, result }) {
 export default function RunDetail() {
   const { runId } = useParams();
   const queryClient = useQueryClient();
+  const [streamStatus, setStreamStatus] = useState('live');
 
   const runQuery = useQuery({
     queryKey: ['run', runId],
@@ -145,6 +182,7 @@ export default function RunDetail() {
   const lastSeqRef = useRef(0);
   useEffect(() => {
     lastSeqRef.current = 0;
+    setStreamStatus('live');
   }, [runId]);
 
   const currentRun = runQuery.data?.run ?? null;
@@ -164,7 +202,12 @@ export default function RunDetail() {
   // redundant refetches.
   const handleStreamEvent = useCallback(
     (event) => {
-      if (!event || event.type === 'stream.error') return;
+      if (!event) return;
+      if (event.type === 'stream.error') {
+        setStreamStatus('reconnecting');
+        return;
+      }
+      setStreamStatus('live');
       const seq = Number(event.payload?.seq ?? 0);
       if (seq > 0) {
         if (seq <= lastSeqRef.current) return;
@@ -180,15 +223,15 @@ export default function RunDetail() {
 
   if (runQuery.isLoading) {
     return (
-      <div className="page page--narrow">
-        <Spinner label="Loading the investigation" />
+      <div className="page--narrow">
+        <LoadingBlock label="Loading the investigation" />
       </div>
     );
   }
 
   if (runQuery.isError) {
     return (
-      <div className="page page--narrow">
+      <div className="page--narrow">
         <EmptyState
           icon="!"
           title="This investigation is not available"
@@ -221,12 +264,29 @@ export default function RunDetail() {
     <div className="stack">
       <header className="page-header">
         <div className="page-header__text">
+          <Link className="back-link" to="/">
+            ← Back to investigations
+          </Link>
           <h1>{source.primary}</h1>
           <p className="page-header__subtitle">
             {source.secondary} · started {formatDateTime(run.createdAt)}
           </p>
         </div>
-        <StatusBadge state={run.state} size="lg" />
+        <div className="page-header__actions">
+          {streamEnabled ? (
+            <span
+              className={`badge ${streamStatus === 'reconnecting' ? 'badge--warning' : 'badge--success badge--live'}`}
+              role="status"
+              aria-live="polite"
+            >
+              <span className="badge__dot" aria-hidden="true" />
+              {streamStatus === 'reconnecting' ? 'Reconnecting…' : 'Live'}
+            </span>
+          ) : null}
+          <span aria-live="polite">
+            <StatusBadge state={run.state} size="lg" />
+          </span>
+        </div>
       </header>
 
       <div className="split-main">
@@ -252,7 +312,7 @@ export default function RunDetail() {
                 </>
               ) : (
                 <p className="prose">
-                  No diagnosis has been produced yet. The run is {run.state?.toLowerCase()}.
+                  No diagnosis has been produced yet. The run is {formatStateLabel(run.state).toLowerCase()}.
                 </p>
               )}
             </div>
@@ -328,7 +388,7 @@ export default function RunDetail() {
                 <dt>Run id</dt>
                 <dd className="mono">{run.id}</dd>
                 <dt>State</dt>
-                <dd>{run.state}</dd>
+                <dd>{formatStateLabel(run.state)}</dd>
                 <dt>Failure signature</dt>
                 <dd className="mono">{run.failureSignature ?? '—'}</dd>
                 <dt>Category</dt>

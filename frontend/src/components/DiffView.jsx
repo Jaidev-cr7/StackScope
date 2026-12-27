@@ -1,4 +1,4 @@
-import { useMemo } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 
 /**
  * Unified-diff parser.
@@ -138,62 +138,118 @@ function fileLabel(file) {
 
 export default function DiffView({ diff, emptyMessage = 'No patch was produced.' }) {
   const files = useMemo(() => parseUnifiedDiff(diff), [diff]);
+  const [wrap, setWrap] = useState(false);
+  const [copied, setCopied] = useState(false);
+  const timerRef = useRef(null);
+
+  useEffect(() => {
+    return () => {
+      if (timerRef.current) clearTimeout(timerRef.current);
+    };
+  }, []);
 
   if (!diff || typeof diff !== 'string' || diff.trim() === '') {
     return <p className="prose">{emptyMessage}</p>;
   }
 
+  const copyDiff = async () => {
+    try {
+      await navigator.clipboard?.writeText(diff);
+      setCopied(true);
+      if (timerRef.current) clearTimeout(timerRef.current);
+      timerRef.current = setTimeout(() => setCopied(false), 2000);
+    } catch {
+      // Clipboard may be unavailable in restricted contexts; fail silently.
+    }
+  };
+
   if (files.length === 0) {
     // A diff we cannot parse is still worth showing verbatim - better a wall
     // of monospace than nothing.
     return (
-      <pre className="log diff__raw" data-testid="diff-raw">
-        {diff}
-      </pre>
+      <div>
+        <div className="toolbar">
+          <span className="toolbar__summary">Raw patch</span>
+          <div className="toolbar__actions">
+            <button type="button" className="btn btn--ghost btn--sm" onClick={copyDiff}>
+              {copied ? 'Copied' : 'Copy diff'}
+            </button>
+          </div>
+        </div>
+        <pre className="log diff__raw" data-testid="diff-raw">
+          {diff}
+        </pre>
+      </div>
     );
   }
 
+  const totalAdded = files.reduce((sum, file) => sum + file.added, 0);
+  const totalRemoved = files.reduce((sum, file) => sum + file.removed, 0);
+
   return (
-    <div className="diff" data-testid="diff-view">
-      {files.map((file, index) => (
-        <section className="diff__file" key={`${fileLabel(file)}-${index}`}>
-          <header className="diff__file-header">
-            <span className="diff__path">{fileLabel(file)}</span>
-            <span className="diff__stat">
-              <span className="added">+{file.added}</span>{' '}
-              <span className="removed">−{file.removed}</span>
-            </span>
-          </header>
+    <div>
+      <div className="toolbar">
+        <span className="toolbar__summary">
+          <span>{files.length === 1 ? '1 file' : `${files.length} files`}</span>
+          <span className="added">+{totalAdded}</span>
+          <span className="removed">−{totalRemoved}</span>
+        </span>
+        <div className="toolbar__actions">
+          <button
+            type="button"
+            className="btn btn--ghost btn--sm"
+            aria-pressed={wrap}
+            onClick={() => setWrap((current) => !current)}
+          >
+            Wrap lines
+          </button>
+          <button type="button" className="btn btn--ghost btn--sm" onClick={copyDiff}>
+            {copied ? 'Copied' : 'Copy diff'}
+          </button>
+        </div>
+      </div>
 
-          {file.binary ? (
-            <p className="diff__note">Binary file - no textual diff.</p>
-          ) : null}
+      <div className={`diff${wrap ? ' diff--wrap' : ''}`} data-testid="diff-view">
+        {files.map((file, index) => (
+          <section className="diff__file" key={`${fileLabel(file)}-${index}`}>
+            <header className="diff__file-header">
+              <span className="diff__path">{fileLabel(file)}</span>
+              <span className="diff__stat">
+                <span className="added">+{file.added}</span>{' '}
+                <span className="removed">−{file.removed}</span>
+              </span>
+            </header>
 
-          {file.hunks.map((hunk, hunkIndex) => (
-            <div className="diff__hunk" key={`${hunk.header}-${hunkIndex}`}>
-              <div className="diff__hunk-header">
-                {hunk.header}
+            {file.binary ? (
+              <p className="diff__note">Binary file - no textual diff.</p>
+            ) : null}
+
+            {file.hunks.map((hunk, hunkIndex) => (
+              <div className="diff__hunk" key={`${hunk.header}-${hunkIndex}`}>
+                <div className="diff__hunk-header">
+                  {hunk.header}
+                </div>
+                <div className="diff__lines">
+                  {hunk.rows.map((row, rowIndex) => (
+                    <div
+                      className={`diff__row diff__row--${row.type}`}
+                      key={`${rowIndex}-${row.text}`}
+                      data-diff-type={row.type}
+                    >
+                      <span className="diff__no">{row.oldNo ?? ''}</span>
+                      <span className="diff__no">{row.newNo ?? ''}</span>
+                      <span className="diff__marker">
+                        {row.type === 'add' ? '+' : row.type === 'del' ? '−' : row.type === 'meta' ? '\\' : ' '}
+                      </span>
+                      <span className="diff__text">{row.text}</span>
+                    </div>
+                  ))}
+                </div>
               </div>
-              <div className="diff__lines">
-                {hunk.rows.map((row, rowIndex) => (
-                  <div
-                    className={`diff__row diff__row--${row.type}`}
-                    key={`${rowIndex}-${row.text}`}
-                    data-diff-type={row.type}
-                  >
-                    <span className="diff__no">{row.oldNo ?? ''}</span>
-                    <span className="diff__no">{row.newNo ?? ''}</span>
-                    <span className="diff__marker">
-                      {row.type === 'add' ? '+' : row.type === 'del' ? '−' : row.type === 'meta' ? '\\' : ' '}
-                    </span>
-                    <span className="diff__text">{row.text}</span>
-                  </div>
-                ))}
-              </div>
-            </div>
-          ))}
-        </section>
-      ))}
+            ))}
+          </section>
+        ))}
+      </div>
     </div>
   );
 }
