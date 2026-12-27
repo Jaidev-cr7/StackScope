@@ -91,7 +91,7 @@ export function createGitHubClient({
    * origin. On a redirect the header is re-evaluated against the *new* URL,
    * so a redirect to a different host receives the request without it.
    */
-  async function rawRequest(instance, url, { accept = 'application/vnd.github+json', headers = {}, raw = false, method = 'GET' } = {}) {
+  async function rawRequest(instance, url, { accept = 'application/vnd.github+json', headers = {}, raw = false, method = 'GET', signal } = {}) {
     const credential = Object.hasOwn(instanceTokens ?? {}, instance.id)
       ? instanceTokens[instance.id]
       : instance === registry.instances[0] ? token : null;
@@ -99,6 +99,10 @@ export function createGitHubClient({
     let redirects = 0;
 
     for (;;) {
+      if (signal?.aborted) {
+        throw signal.reason ?? new DOMException('The operation was aborted.', 'AbortError');
+      }
+
       const requestHeaders = {
         Accept: accept,
         'User-Agent': 'stackscope',
@@ -116,15 +120,22 @@ export function createGitHubClient({
         delete requestHeaders.Authorization;
       }
 
+      const requestSignal = signal
+        ? AbortSignal.any([signal, AbortSignal.timeout(30_000)])
+        : AbortSignal.timeout(30_000);
+
       let response;
       try {
         response = await doFetch(current.toString(), {
           method,
           headers: requestHeaders,
           redirect: 'manual',
-          signal: AbortSignal.timeout(30_000),
+          signal: requestSignal,
         });
-      } catch {
+      } catch (error) {
+        if (signal?.aborted) {
+          throw signal.reason ?? error;
+        }
         throw new GitHubError('Could not reach the GitHub API.', {
           code: 'network_error',
         });
@@ -190,7 +201,7 @@ export function createGitHubClient({
    * when it points at the instance's own API origin, so a hostile response
    * cannot steer the client at another host.
    */
-  async function paginate(instance, path, { perPage = 100, maxPages = 10, pagination } = {}) {
+  async function paginate(instance, path, { perPage = 100, maxPages = 10, pagination, signal } = {}) {
     const results = [];
     let next = new URL(`${instance.apiOrigin}${instance.apiPathPrefix}${path}`);
     next.searchParams.set('per_page', String(perPage));
@@ -201,6 +212,7 @@ export function createGitHubClient({
       pages += 1;
       const response = await rawRequest(instance, next, {
         accept: 'application/vnd.github+json',
+        signal,
       });
       if (!response.ok) {
         await response.body?.cancel().catch(() => {});
@@ -249,9 +261,9 @@ export function createGitHubClient({
     },
 
     /** The repository's metadata. */
-    async getRepository({ owner, repo, instanceId }) {
+    async getRepository({ owner, repo, instanceId, signal }) {
       const instance = instanceById(instanceId);
-      const data = await request(instance, `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`);
+      const data = await request(instance, `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`, { signal });
       const visibility = data.visibility === 'internal' ? 'internal'
         : data.private === true || data.visibility === 'private' ? 'private'
           : data.visibility === 'public' || data.private === false ? 'public' : 'private';
@@ -404,11 +416,12 @@ export function createGitHubClient({
     },
 
     /** The workflow run's metadata. */
-    async getWorkflowRun({ owner, repo, workflowRunId, instanceId }) {
+    async getWorkflowRun({ owner, repo, workflowRunId, instanceId, signal }) {
       const instance = instanceById(instanceId);
       const data = await request(
         instance,
         `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/actions/runs/${encodeURIComponent(workflowRunId)}`,
+        { signal },
       );
       return {
         ...normaliseRun(data, instance.id),
@@ -422,13 +435,13 @@ export function createGitHubClient({
     },
 
     /** The jobs of a workflow run. */
-    async listJobs({ owner, repo, workflowRunId, runAttempt, instanceId }) {
+    async listJobs({ owner, repo, workflowRunId, runAttempt, instanceId, signal }) {
       const instance = instanceById(instanceId);
       const attemptPath = Number.isSafeInteger(runAttempt) && runAttempt > 0 ? `/attempts/${runAttempt}` : '';
       const path =
         `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/actions/runs/` +
         `${encodeURIComponent(workflowRunId)}${attemptPath}/jobs?per_page=100`;
-      const items = await paginate(instance, path, { perPage: 100, maxPages: 5 });
+      const items = await paginate(instance, path, { perPage: 100, maxPages: 5, signal });
       return items.map((job) => ({
         id: String(job.id ?? ''),
         name: job.name ?? null,
@@ -457,14 +470,14 @@ export function createGitHubClient({
      * investigation is about. The error says so, rather than leaving the
      * caller to work it out from a status code.
      */
-    async getJobLog({ owner, repo, jobId, instanceId }) {
+    async getJobLog({ owner, repo, jobId, instanceId, signal }) {
       const instance = instanceById(instanceId);
       const response = await request(
         instance,
         `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/actions/jobs/${encodeURIComponent(jobId)}/logs`,
-        { accept: 'application/vnd.github.v3+json', raw: true },
+        { accept: 'application/vnd.github.v3+json', raw: true, signal },
       );
-      const buffer = await readBounded(response, 10 * 1024 * 1024, 'log_too_large');
+      const buffer = await readBounded(response, 10 * 1024 * 1024, 'log_too_large', signal);
       if (!buffer.length) throw new GitHubError('GitHub returned an empty job log.', { code: 'missing_logs' });
       return buffer.toString('utf8');
     },
@@ -477,15 +490,15 @@ export function createGitHubClient({
      * before writing anything, and once to extract. The archive is therefore
      * buffered, which is also what lets the two passes see the same bytes.
      */
-    async getSourceArchive({ owner, repo, ref, instanceId }) {
+    async getSourceArchive({ owner, repo, ref, instanceId, signal }) {
       const instance = instanceById(instanceId);
       const response = await request(
         instance,
         `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/tarball/${encodeURIComponent(ref)}`,
-        { accept: 'application/vnd.github+json', raw: true },
+        { accept: 'application/vnd.github+json', raw: true, signal },
       );
 
-      const buffer = await readBounded(response, MAX_ARCHIVE_BYTES, 'archive_too_large');
+      const buffer = await readBounded(response, MAX_ARCHIVE_BYTES, 'archive_too_large', signal);
 
       return {
         contentType: response.headers.get('content-type'),
@@ -495,8 +508,12 @@ export function createGitHubClient({
   };
 }
 
-async function readBounded(response, maxBytes, code) {
+async function readBounded(response, maxBytes, code, signal) {
   const tooLarge = () => new GitHubError('The GitHub download exceeds the configured size limit.', { code });
+  if (signal?.aborted) {
+    await response.body?.cancel().catch(() => {});
+    throw signal.reason ?? new DOMException('The operation was aborted.', 'AbortError');
+  }
   if (Number(response.headers.get('content-length')) > maxBytes) {
     await response.body?.cancel();
     throw tooLarge();
@@ -510,6 +527,10 @@ async function readBounded(response, maxBytes, code) {
   const chunks = [];
   let length = 0;
   for await (const chunk of response.body) {
+    if (signal?.aborted) {
+      await response.body?.cancel().catch(() => {});
+      throw signal.reason ?? new DOMException('The operation was aborted.', 'AbortError');
+    }
     length += chunk.length;
     if (length > maxBytes) throw tooLarge();
     chunks.push(chunk);
@@ -576,6 +597,15 @@ function toGitHubError(response, path, instance) {
   }
 
   if (status === 404) {
+    // Match `requireRepositoryAccess` for repository 404s so an unprivileged
+    // user cannot distinguish a non-existent repository from a private
+    // repository visible to GITHUB_TOKEN.
+    if (/(?:^|\/)repos\/[^/]+\/[^/]+\/?$/.test(path)) {
+      return new GitHubError(
+        'The repository does not exist or is unavailable to this account.',
+        { status, code: 'not_found' },
+      );
+    }
     return new GitHubError(
       'GitHub answered 404. The repository or run does not exist, or the token cannot see it - ' +
         'a private repository answers 404 to a caller without access.',

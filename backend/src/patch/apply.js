@@ -63,7 +63,8 @@ export function repairHunkHeaders(diffText) {
     for (let j = i + 1; j < lines.length; j += 1) {
       const body = lines[j];
       if (body.startsWith('@@') || body.startsWith('diff --git')) break;
-      if (body.startsWith('--- ') || body.startsWith('+++ ')) break;
+      if (body.startsWith('--- ') && lines[j + 1]?.startsWith('+++ ')) break;
+      if (body.startsWith('+++ ') && lines[j - 1]?.startsWith('--- ')) break;
       const marker = body[0];
       if (marker === '+') newCount += 1;
       else if (marker === '-') oldCount += 1;

@@ -28,10 +28,12 @@ import { fingerprintRepository } from '../agent/fingerprint.js';
 import { analyzeFailure } from '../analysis/failure.js';
 import { logger } from '../logger.js';
 import { resolvePlan } from '../runner/registry.js';
+import { MAVEN_ADAPTER_ID, MAVEN_CI_COMMAND } from '../runner/adapters/javaMaven.js';
 import { runIsolated, selectRuntime } from '../runner/isolate.js';
 import { provisionDependencies } from '../runner/provision.js';
 import { packageManagerEnv, resolvePackageManager } from '../runner/packageManager.js';
 import { applyUnifiedDiff, parseDiff, stripDiffPrefix } from './apply.js';
+import { readTextFileInside } from '../security/paths.js';
 import { reason as reasonFor } from '../domain/patchStatus.js';
 import { redactSecrets } from '../security/redact.js';
 import { createCheckoutReader } from '../sandbox/checkout.js';
@@ -86,8 +88,18 @@ function testOutput(result) {
 
 function reportsTestResult(output, failed) {
   const patterns = failed
-    ? [/^\s*(?:ℹ|#) fail [1-9]\d*\s*$/m, /^\s*Tests?\s*:?\s*[1-9]\d* failed\b/m, /^\s*[1-9]\d* failing\b/m]
-    : [/^\s*(?:ℹ|#) pass [1-9]\d*\s*$/m, /^\s*Tests?\s*:?\s*[1-9]\d* passed\b/m, /^\s*[1-9]\d* passing\b/m];
+    ? [
+        /^\s*(?:ℹ|#) fail [1-9]\d*\s*$/m,
+        /^\s*Tests?\s*:?\s*(?:[^\r\n]*\b)?[1-9]\d* failed\b/m,
+        /^\s*Test Files\s+(?:[^\r\n]*\b)?[1-9]\d* failed\b/m,
+        /^\s*[1-9]\d* failing\b/m,
+      ]
+    : [
+        /^\s*(?:ℹ|#) pass [1-9]\d*\s*$/m,
+        /^\s*Tests?\s*:?\s*(?:[^\r\n]*\b)?[1-9]\d* passed\b/m,
+        /^\s*Test Files\s+(?:[^\r\n]*\b)?[1-9]\d* passed\b/m,
+        /^\s*[1-9]\d* passing\b/m,
+      ];
   return patterns.some((pattern) => pattern.test(output));
 }
 
@@ -98,38 +110,67 @@ function reportedCases(output) {
   const total = /^(?:ℹ|#) tests (\d+)\s*$/m.exec(output);
   const pass = /^(?:ℹ|#) pass (\d+)\s*$/m.exec(output);
   const fail = /^(?:ℹ|#) fail (\d+)\s*$/m.exec(output);
-  const spec = /^(\s*)([✖✕✗×✔✓√])\s+(.+?)\s+\([\d.]+\s*ms\)\s*$/;
-  const tap = /^(\s*)(ok|not ok) \d+ - (.+)$/;
 
-  for (const line of output.split(/\r?\n/)) {
-    // The Node spec reporter prints failing cases again after its totals.
-    if (/^(?:ℹ|#) tests \d+/.test(line)) break;
-    const heading = /^(\s*)(?:[▶▸] |# Subtest: )(.+)$/.exec(line);
-    if (heading) {
-      const indentation = heading[1].length;
-      while (suites.length && suites.at(-1).indentation >= indentation) suites.pop();
-      if (suites.length) suites.at(-1).children = true;
-      suites.push({ indentation, name: heading[2], children: false });
-      continue;
+  if (total) {
+    const spec = /^(\s*)([✖✕✗×✔✓√])\s+(.+?)\s+\([\d.]+\s*ms\)\s*$/;
+    const tap = /^(\s*)(ok|not ok) \d+ - (.+)$/;
+
+    for (const line of output.split(/\r?\n/)) {
+      // The Node spec reporter prints failing cases again after its totals.
+      if (/^(?:ℹ|#) tests \d+/.test(line)) break;
+      const heading = /^(\s*)(?:[▶▸] |# Subtest: )(.+)$/.exec(line);
+      if (heading) {
+        const indentation = heading[1].length;
+        while (suites.length && suites.at(-1).indentation >= indentation) suites.pop();
+        if (suites.length) suites.at(-1).children = true;
+        suites.push({ indentation, name: heading[2], children: false });
+        continue;
+      }
+      const match = spec.exec(line) ?? tap.exec(line);
+      if (!match) continue;
+      const [, indent, marker, label] = match;
+      while (suites.length && suites.at(-1).indentation > indent.length) suites.pop();
+      const headingAtThisLevel = suites.at(-1)?.indentation === indent.length ? suites.pop() : null;
+      if (headingAtThisLevel?.name === label && headingAtThisLevel.children) continue;
+      if (/#\s*(?:skip|todo)\b/i.test(line)) continue;
+
+      const name = [...suites.map((suite) => suite.name), label].join(' > ');
+      if (results.has(name)) ambiguous = true;
+      results.set(name, !/^(?:[✖✕✗×]|not ok)$/.test(marker));
     }
-    const match = spec.exec(line) ?? tap.exec(line);
-    if (!match) continue;
-    const [, indent, marker, label] = match;
-    while (suites.length && suites.at(-1).indentation > indent.length) suites.pop();
-    const headingAtThisLevel = suites.at(-1)?.indentation === indent.length ? suites.pop() : null;
-    if (headingAtThisLevel?.name === label && headingAtThisLevel.children) continue;
-    if (/#\s*(?:skip|todo)\b/i.test(line)) continue;
 
-    const name = [...suites.map((suite) => suite.name), label].join(' > ');
-    if (results.has(name)) ambiguous = true;
-    results.set(name, !/^(?:[✖✕✗×]|not ok)$/.test(marker));
+    const failing = [...results.values()].filter((passed) => !passed).length;
+    const passing = results.size - failing;
+    const complete = !ambiguous && Number(total[1]) >= results.size &&
+      Number(pass?.[1] ?? 0) === passing && Number(fail?.[1] ?? 0) === failing;
+    return { complete, total: Number(total[1]), passing, failing, results, summaryOnly: false };
   }
 
-  const failing = [...results.values()].filter((passed) => !passed).length;
-  const passing = results.size - failing;
-  const complete = !ambiguous && total && Number(total[1]) >= results.size &&
-    Number(pass?.[1] ?? 0) === passing && Number(fail?.[1] ?? 0) === failing;
-  return { complete, total: total ? Number(total[1]) : null, results, failing };
+  // Vitest summary: e.g. `Tests  2 failed | 3 passed (5)` or `Tests  5 passed (5)`
+  const vitestMatch = /^\s*Tests\s+([^\r\n]+?)\s*\((\d+)\)\s*$/m.exec(output);
+  if (vitestMatch) {
+    const summaryText = vitestMatch[1];
+    const totalCount = Number(vitestMatch[2]);
+    const failing = Number(/(\d+)\s+failed\b/i.exec(summaryText)?.[1] ?? 0);
+    const passing = Number(/(\d+)\s+passed\b/i.exec(summaryText)?.[1] ?? 0);
+    const skipped = Number(/(\d+)\s+(?:skipped|todo)\b/i.exec(summaryText)?.[1] ?? 0);
+    const complete = totalCount > 0 && (failing + passing + skipped === totalCount) && (failing + passing > 0);
+    return { complete, total: totalCount, passing, failing, results, summaryOnly: true };
+  }
+
+  // Jest summary: e.g. `Tests:       1 failed, 2 passed, 3 total`
+  const jestMatch = /^\s*Tests:\s+([^\r\n]+?),\s*(\d+)\s+total\s*$/m.exec(output);
+  if (jestMatch) {
+    const summaryText = jestMatch[1];
+    const totalCount = Number(jestMatch[2]);
+    const failing = Number(/(\d+)\s+failed\b/i.exec(summaryText)?.[1] ?? 0);
+    const passing = Number(/(\d+)\s+passed\b/i.exec(summaryText)?.[1] ?? 0);
+    const skipped = Number(/(\d+)\s+(?:skipped|pending|todo)\b/i.exec(summaryText)?.[1] ?? 0);
+    const complete = totalCount > 0 && (failing + passing + skipped === totalCount) && (failing + passing > 0);
+    return { complete, total: totalCount, passing, failing, results, summaryOnly: true };
+  }
+
+  return { complete: false, total: null, passing: 0, failing: 0, results, summaryOnly: false };
 }
 
 function matchesCiCases(expected, observed) {
@@ -146,6 +187,10 @@ function matchesCiCases(expected, observed) {
 /** What a verified patch says about itself. */
 export const VERIFIED_REASON =
   'The failing command failed on the unmodified checkout and passed on the patched checkout.';
+
+/** What a verified Maven build says about itself. */
+export const VERIFIED_BUILD_REASON =
+  'The Maven build failed on the unmodified checkout with the reported compiler error and succeeded on the patched checkout, in the same sandbox with the same command.';
 
 /**
  * Files that hold tests.
@@ -178,8 +223,10 @@ export function looksLikeTestSource(text) {
   if (typeof text !== 'string' || text.length === 0) return false;
   return [
     /\b(?:describe|context|suite)\s*\(/,
-    /\b(?:it|test|specify)\s*\(/,
+    /(?<![.\w$])(?:it|test|specify)\s*\(/,
     /\btest\s*[:=]\s*['"`]/,
+    /\bfrom\s+['"](?:node:assert(?:\/strict)?|assert(?:\/strict)?|chai)['"]/,
+    /\brequire\s*\(\s*['"](?:node:assert(?:\/strict)?|assert(?:\/strict)?|chai)['"]\s*\)/,
     /^\s*def\s+test_/m,
     /^\s*class\s+Test\w*/m,
     /@Test\b/,
@@ -197,6 +244,16 @@ export function looksLikeTestSource(text) {
  */
 export function isTestFile(relativePath, contents = null) {
   if (isTestPath(relativePath)) return true;
+  // The JavaScript-style markers (`it(`, `test(`, `describe(`) are ordinary
+  // identifiers in a JVM language - a shell implementation can have a `test`
+  // builtin - so they say nothing about a .java file. JVM sources are tests
+  // when they use a JVM test framework.
+  if (/\.(?:java|kt|scala|groovy)$/i.test(String(relativePath ?? ''))) {
+    return typeof contents === 'string' && [
+      /@(?:Test|ParameterizedTest|RepeatedTest|TestFactory|TestTemplate)\b/,
+      /^\s*import\s+(?:static\s+)?(?:org\.junit|org\.testng|org\.assertj|org\.mockito)\b/m,
+    ].some((pattern) => pattern.test(contents));
+  }
   return looksLikeTestSource(contents);
 }
 
@@ -237,7 +294,7 @@ function readDiffTargets(diffText) {
 function isRunnerConfiguration(relative) {
   const name = path.posix.basename(relative);
   return relative.startsWith('.github/workflows/') ||
-    /^(?:package(?:-lock)?\.json|npm-shrinkwrap\.json|yarn\.lock|pnpm-lock\.yaml|pnpm-workspace\.yaml|\.npmrc|\.yarnrc(?:\.yml)?|\.pnp\..+)$/i.test(name) ||
+    /^(?:pom\.xml|mvnw(?:\.cmd)?|package(?:-lock)?\.json|npm-shrinkwrap\.json|yarn\.lock|pnpm-lock\.yaml|pnpm-workspace\.yaml|\.npmrc|\.yarnrc(?:\.yml)?|\.pnp\..+)$/i.test(name) ||
     /^(?:\.?(?:vitest|vite|jest|mocha|cypress|playwright|karma|ava|babel|swc|webpack|tsconfig))(?:[.-]|rc|$)/i.test(name);
 }
 
@@ -339,14 +396,24 @@ export async function verifyDiff({
   };
 
   const plan = await resolvePlan({ files, readFile: trackingRead });
+  // A Maven build is the command; there is no per-case test report to compare.
+  const javaBuild = plan.adapterId === MAVEN_ADAPTER_ID;
 
   // The package manager is resolved from the same evidence as the plan, so
   // the install step and the test step cannot disagree about what the
   // project is.
+  // Read `.yarnrc.yml` directly via `readTextFileInside` (dotfiles are omitted
+  // from `reader.listFiles()`) so Yarn Berry `plugins:` directives are always
+  // inspected before provisioning.
+  const yarnrc = await readTextFileInside(checkoutRoot, '.yarnrc.yml')
+    .then((result) => result.content)
+    .catch(() => null);
+
   const packageManagerResolution = resolvePackageManager({
     files,
     manifest: await readManifest(checkoutRoot),
     yarnLock: files.includes('yarn.lock') ? await reader.readFile('yarn.lock') : null,
+    yarnrc,
   });
 
   let provisioningEvidence = null;
@@ -370,9 +437,11 @@ export async function verifyDiff({
       repositoryIdentity,
       commitSha,
       patchIdentity,
-      packageManager: packageManagerResolution.family,
-      packageManagerVersion: packageManagerResolution.version,
-      lockfile: packageManagerResolution.lockfile,
+      packageManager: javaBuild ? 'maven' : packageManagerResolution.family,
+      packageManagerVersion: javaBuild ? null : packageManagerResolution.version,
+      lockfile: javaBuild ? null : packageManagerResolution.lockfile,
+      ciCommand: javaBuild ? MAVEN_CI_COMMAND : null,
+      mavenWrapper: javaBuild ? files.includes('mvnw') : null,
       provisioning: provisioningEvidence,
       failureSignature: redactSecrets(expectedFailure?.signature) || null,
       reasonCode: code,
@@ -429,9 +498,11 @@ export async function verifyDiff({
     );
   }
 
-  const requiresProvisioning = packageManagerResolution.corepack ||
-    (plan.requiresInstall && await needsInstall(checkoutRoot));
-  if (requiresProvisioning && !packageManagerResolution.ok) {
+  const requiresProvisioning = javaBuild
+    ? true
+    : packageManagerResolution.corepack ||
+      (plan.requiresInstall && await needsInstall(checkoutRoot));
+  if (requiresProvisioning && !javaBuild && !packageManagerResolution.ok) {
     const code = packageManagerResolution.code === 'CONFLICTING_LOCKFILES'
       ? 'CONFLICTING_LOCKFILES'
       : 'DEPENDENCY_SETUP_UNSAFE';
@@ -462,13 +533,17 @@ export async function verifyDiff({
     }
   }
   const cacheDir = '/workspace/.stackscope-deps';
-  const env = {
-    ...packageManagerEnv(packageManagerResolution.family, { cacheDir }),
-    HOME: '/tmp',
-    CI: '1',
-    COREPACK_HOME: `${cacheDir}/corepack`,
-    COREPACK_ENABLE_NETWORK: '0',
-  };
+  const env = javaBuild
+    // No proxy, no settings and no network: the build is offline against the
+    // repository the provisioning step filled.
+    ? { HOME: '/tmp', CI: '1', LANG: 'C.UTF-8', MAVEN_CONFIG: '/tmp/.m2', MAVEN_OPTS: '-Xmx384m' }
+    : {
+      ...packageManagerEnv(packageManagerResolution.family, { cacheDir }),
+      HOME: '/tmp',
+      CI: '1',
+      COREPACK_HOME: `${cacheDir}/corepack`,
+      COREPACK_ENABLE_NETWORK: '0',
+    };
 
   // --- the baseline: the same command, before the patch --------------------
   if (requiresProvisioning) {
@@ -485,7 +560,7 @@ export async function verifyDiff({
     const provisioning = await provisionDependencies({
       checkoutRoot,
       plan,
-      resolution: packageManagerResolution,
+      resolution: javaBuild ? null : packageManagerResolution,
       sandboxRoot,
       runtime,
       signal,
@@ -519,7 +594,10 @@ export async function verifyDiff({
 
   const runTests = (cwd) => {
     signal?.throwIfAborted();
-    return executeTests({ argv, cwd, root: sandboxRoot, timeoutMs, runtime, env, signal });
+    return executeTests({
+      argv, cwd, root: sandboxRoot, timeoutMs, runtime, env, signal,
+      ...(javaBuild ? { image: config.execution.javaImage } : {}),
+    });
   };
   const infrastructureError = (result) =>
     result.infrastructureError || result.signal || !Number.isInteger(result.exitCode);
@@ -548,16 +626,20 @@ export async function verifyDiff({
     );
   }
 
-  let baselineCases = null;
+  const baselineOutput = redactSecrets(testOutput(baseline));
+  const baselineCases = reportedCases(baselineOutput);
   if (expectedFailure) {
-    const output = redactSecrets(testOutput(baseline));
-    const observed = analyzeFailure(output, {
+    const observed = analyzeFailure(baselineOutput, {
       roots: ['/workspace'],
     });
-    baselineCases = reportedCases(output);
-    if (baseline.truncated || !expectedFailure.signature || !reportsTestResult(output, true) ||
-        observed.category !== expectedFailure.category || observed.signature !== expectedFailure.signature ||
-        !matchesCiCases(expectedFailure.failingTests, observed.failingTests)) {
+    // A Maven build reports `BUILD FAILURE`, not a test summary; the compiler
+    // diagnostic must still be the one CI reported.
+    const reproduced = javaBuild
+      ? /BUILD FAILURE/.test(baselineOutput)
+      : reportsTestResult(baselineOutput, true) &&
+        matchesCiCases(expectedFailure.failingTests, observed.failingTests);
+    if (baseline.truncated || !expectedFailure.signature || !reproduced ||
+        observed.category !== expectedFailure.category || observed.signature !== expectedFailure.signature) {
       return finish('APPLIES_CLEANLY', 'BASELINE_FAILURE_MISMATCH', null, {
         baseline: summarise(baseline, argv), files: preview.changed,
       });
@@ -700,16 +782,36 @@ export async function verifyDiff({
     return finish('APPLIES_CLEANLY', 'PATCH_MODIFIES_TESTS', touchedTests.join(', '), results);
   }
   const output = redactSecrets(testOutput(patched));
+  if (javaBuild) {
+    // The same build, offline, in the same sandbox, now exits zero and says so.
+    if (patched.truncated || !/BUILD SUCCESS/.test(output)) {
+      return finish('APPLIES_CLEANLY', 'PATCHED_TESTS_UNCONFIRMED', null, results);
+    }
+    logger.info({ files: applied.changed }, 'patch verified by two real Maven builds');
+    return finish('VERIFIED', null, null, { ...results, reason: VERIFIED_BUILD_REASON });
+  }
   const emptySuite = /^\s*(?:# tests 0\b|(?:Tests|Test Suites)\s*:?\s*0\b|no test files found|no tests found)/im;
-  const patchedCases = baselineCases ? reportedCases(output) : null;
-  const sameCasesPassed = !baselineCases || (
-    baselineCases.complete && patchedCases.complete && baselineCases.failing > 0 &&
-    baselineCases.total === patchedCases.total &&
-    baselineCases.results.size === patchedCases.results.size &&
-    [...baselineCases.results.keys()].every((name) => patchedCases.results.get(name) === true)
+  const patchedCases = reportedCases(output);
+  const baselineFailingEntries = [...baselineCases.results.entries()].filter(([, passed]) => !passed);
+  const baselineWasFileLoadCrash = !baselineCases.summaryOnly &&
+    baselineFailingEntries.length > 0 &&
+    baselineFailingEntries.every(([name]) => isTestPath(name));
+  const sameCasesPassed = Boolean(
+    baselineCases.complete && patchedCases.complete &&
+    baselineCases.failing > 0 && patchedCases.failing === 0 &&
+    patchedCases.passing >= baselineCases.passing + baselineCases.failing &&
+    (baselineCases.summaryOnly || patchedCases.summaryOnly
+      ? baselineCases.summaryOnly === patchedCases.summaryOnly && baselineCases.total === patchedCases.total
+      : baselineWasFileLoadCrash
+        ? patchedCases.total >= baselineCases.total
+        : (
+            baselineCases.total === patchedCases.total &&
+            baselineCases.results.size === patchedCases.results.size &&
+            [...baselineCases.results.keys()].every((name) => patchedCases.results.get(name) === true)
+          ))
   );
   if (patched.truncated || !sameCasesPassed ||
-      (expectedFailure && !reportsTestResult(output, false)) || emptySuite.test(output)) {
+      !reportsTestResult(output, false) || emptySuite.test(output)) {
     return finish('APPLIES_CLEANLY', 'PATCHED_TESTS_UNCONFIRMED', null, results);
   }
 

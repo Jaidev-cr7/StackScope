@@ -65,6 +65,29 @@ export function createApp({ db = getDb(), limiters, githubClient = null, webhook
     }),
   );
 
+  const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]']);
+  const isAllowedOrigin = (origin, req = null) => {
+    if (!origin) return false;
+    if (config.frontendOrigins.includes(origin)) return true;
+    // Allow exact same-origin requests (e.g. behind a single-origin reverse proxy).
+    const host = req?.get?.('host');
+    if (host && (origin === `http://${host}` || origin === `https://${host}`)) return true;
+    // In development, treat localhost / 127.0.0.1 / [::1] as equivalent local
+    // loopback origins so Vite/local-proxy port or host differences do not
+    // falsely trip CSRF protection. Production strictly enforces FRONTEND_ORIGIN.
+    if (config.env === 'development') {
+      try {
+        const parsed = new URL(origin);
+        if (parsed.protocol === 'http:' && LOOPBACK_HOSTS.has(parsed.hostname)) {
+          return true;
+        }
+      } catch {
+        return false;
+      }
+    }
+    return false;
+  };
+
   app.use(
     cors({
       // Echo the request's origin only when it is on the allow list. `*` and
@@ -72,7 +95,7 @@ export function createApp({ db = getDb(), limiters, githubClient = null, webhook
       // credentials.
       origin(origin, callback) {
         if (!origin) return callback(null, true); // curl, server-to-server
-        if (config.frontendOrigins.includes(origin)) return callback(null, true);
+        if (isAllowedOrigin(origin)) return callback(null, true);
         return callback(null, false);
       },
       credentials: true,
@@ -106,23 +129,32 @@ export function createApp({ db = getDb(), limiters, githubClient = null, webhook
 
   // Explicit CSRF protection for state-changing API requests (excluding
   // server-to-server GitHub webhooks above). Rejects cross-origin browser
-  // requests and cross-site Fetch Metadata even on sibling subdomains.
+  // requests, cross-site Fetch Metadata, and same-site requests that omit
+  // an allowed Origin header (protecting against sibling-subdomain CSRF).
   const STATE_CHANGING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
   app.use('/api', (req, res, next) => {
     if (!STATE_CHANGING_METHODS.has(req.method)) return next();
     const origin = req.get('Origin');
-    if (origin && !config.frontendOrigins.includes(origin)) {
+    if (origin && !isAllowedOrigin(origin, req)) {
       return res.status(403).json({
         error: 'csrf_origin_denied',
         message: 'Cross-origin state-changing requests are not allowed.',
       });
     }
-    const fetchSite = req.get('Sec-Fetch-Site');
-    if (fetchSite && fetchSite.toLowerCase() === 'cross-site') {
-      return res.status(403).json({
-        error: 'csrf_origin_denied',
-        message: 'Cross-site state-changing requests are not allowed.',
-      });
+    const fetchSite = req.get('Sec-Fetch-Site')?.toLowerCase();
+    if (fetchSite) {
+      if (fetchSite === 'cross-site') {
+        return res.status(403).json({
+          error: 'csrf_origin_denied',
+          message: 'Cross-site state-changing requests are not allowed.',
+        });
+      }
+      if (!origin && fetchSite !== 'same-origin' && fetchSite !== 'none') {
+        return res.status(403).json({
+          error: 'csrf_origin_denied',
+          message: 'Same-site state-changing requests require an allowed Origin header.',
+        });
+      }
     }
     return next();
   });
@@ -159,8 +191,8 @@ export function createApp({ db = getDb(), limiters, githubClient = null, webhook
   });
 
   app.use('/api/auth', authRoutes({ db, limiters }));
-  app.use('/api/runs', runRoutes({ db, client: githubClient }));
-  app.use('/api/repositories', repositoryRoutes({ db, client: githubClient }));
+  app.use('/api/runs', runRoutes({ db, client: githubClient, limiters }));
+  app.use('/api/repositories', repositoryRoutes({ db, client: githubClient, limiters }));
 
   // Unknown API path: JSON, not Express's default HTML.
   app.use('/api', (_req, res) => {
@@ -178,6 +210,12 @@ export function createApp({ db = getDb(), limiters, githubClient = null, webhook
   app.use((err, req, res, _next) => {
     if (err instanceof ApiError) {
       return res.status(err.status).json({ error: err.code, message: redactSecrets(err.message), issues: redactJson(err.issues ?? null) });
+    }
+    if (err?.code === 'AUTH_OVERLOADED') {
+      return res.status(err.status ?? 503).json({
+        error: 'auth_overloaded',
+        message: 'Authentication service is temporarily overloaded. Try again shortly.',
+      });
     }
     if (err?.type === 'entity.parse.failed') {
       return res.status(400).json({ error: 'invalid_json', message: 'The request body was not valid JSON.' });

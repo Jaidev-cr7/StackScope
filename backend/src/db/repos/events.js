@@ -75,7 +75,12 @@ export function appendEvent(db, { runId, userId, type, payload = null }) {
   const seq = insert.immediate();
   const createdAt = nowIso();
   const sanitized = sanitizePayload(payload);
-  runEventBus.emit(runId, { runId, seq, type, payload: sanitized, createdAt });
+  // Defer bus notification to a microtask so multi-event synchronous
+  // transactions (e.g., `run.state: COMPLETED` + `run.completed`) commit all
+  // rows before SSE subscribers flush and check terminal state.
+  queueMicrotask(() => {
+    runEventBus.emit(runId, { runId, seq, type, payload: sanitized, createdAt });
+  });
   return { runId, seq, type, payload: sanitized, createdAt };
 }
 

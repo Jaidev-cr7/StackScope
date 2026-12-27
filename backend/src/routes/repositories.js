@@ -13,6 +13,7 @@
 // what it points at, and returns the candidates - so a user can look before
 // anything is downloaded, and so an invalid link produces no rows at all.
 import { Router } from 'express';
+import rateLimit from 'express-rate-limit';
 import { z } from 'zod';
 
 import { getDb } from '../db/index.js';
@@ -78,23 +79,54 @@ export function githubErrorStatus(code) {
   );
 }
 
+export const REPOSITORY_NOT_FOUND_MESSAGE =
+  'The repository does not exist or is unavailable to this account.';
+
 export function requireRepositoryAccess(userId, repository) {
   // The configured GitHub token proves installation access. Explicit local
   // account grants control who can use it to read non-public repositories.
   const nonPublic = repository.private || ['private', 'internal'].includes(repository.visibility);
   if (nonPublic && !config.github.privateUserIds.includes(userId)) {
-    throw new GitHubError('This repository is unavailable to your account.', { code: 'not_found' });
+    throw new GitHubError(REPOSITORY_NOT_FOUND_MESSAGE, { status: 404, code: 'not_found' });
   }
 }
 
-export function repositoryRoutes({ db = getDb(), client = null } = {}) {
+export function createRepositoryLimiters({
+  resolve = config.isTest ? 1000 : 60,
+  runs = config.isTest ? 1000 : 60,
+} = {}) {
+  return {
+    resolveLimiter: rateLimit({
+      windowMs: 60 * 1000,
+      limit: resolve,
+      keyGenerator: (req) => req.userId ?? req.ip,
+      standardHeaders: 'draft-7',
+      legacyHeaders: false,
+      message: { error: 'too_many_requests', message: 'Too many repository resolve requests. Try again shortly.' },
+    }),
+    repositoryRunsLimiter: rateLimit({
+      windowMs: 60 * 1000,
+      limit: runs,
+      keyGenerator: (req) => req.userId ?? req.ip,
+      standardHeaders: 'draft-7',
+      legacyHeaders: false,
+      message: { error: 'too_many_requests', message: 'Too many repository run lookups. Try again shortly.' },
+    }),
+  };
+}
+
+export function repositoryRoutes({ db = getDb(), client = null, limiters } = {}) {
   const router = Router();
+  const defaultLimiters = createRepositoryLimiters();
+  const resolveLimiter = limiters?.resolveLimiter ?? defaultLimiters.resolveLimiter;
+  const repositoryRunsLimiter = limiters?.repositoryRunsLimiter ?? defaultLimiters.repositoryRunsLimiter;
 
   router.use(requireAuth(db));
 
   /** Turn a pasted link into a repository and a list of candidates. */
   router.post(
     '/resolve',
+    resolveLimiter,
     asyncHandler(async (req, res) => {
       const parsed = resolveSchema.safeParse(req.body ?? {});
       if (!parsed.success) {
@@ -229,6 +261,7 @@ export function repositoryRoutes({ db = getDb(), client = null } = {}) {
   /** The recent runs of a repository, for reopening it and picking another failure. */
   router.get(
     '/:repositoryId/runs',
+    repositoryRunsLimiter,
     asyncHandler(async (req, res) => {
       const page = z.coerce.number().int().min(1).max(20).default(1).safeParse(req.query.page);
       if (!page.success) throw ApiError.badRequest('invalid_query', 'Invalid workflow results page.');

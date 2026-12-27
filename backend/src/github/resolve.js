@@ -35,8 +35,8 @@ export const RUN_CLASSIFICATIONS = Object.freeze([
 ]);
 
 const IN_PROGRESS_STATUSES = new Set(['queued', 'in_progress', 'waiting', 'requested', 'pending', 'waiting_for_runner']);
-const FAILED_CONCLUSIONS = new Set(['failure', 'timed_out', 'startup_failure', 'action_required']);
-const SKIPPED_CONCLUSIONS = new Set(['skipped', 'neutral', 'stale']);
+const FAILED_CONCLUSIONS = new Set(['failure', 'timed_out', 'startup_failure']);
+const SKIPPED_CONCLUSIONS = new Set(['skipped', 'neutral', 'stale', 'action_required']);
 
 /**
  * Classify one workflow run.
@@ -286,10 +286,10 @@ async function resolveRunLink(context, { client, parsed, owner, repo, instanceId
       jobConclusion: match.conclusion ?? null,
     });
     context.notes.push(`Job "${match.name ?? match.id}" belongs to run ${parsed.runId}.`);
-    if (candidate.classification === 'failed') {
-      Object.assign(candidate, classifyRun({ ...match, status: match.status ?? 'completed' }));
-      candidate.relevant = candidate.classification === 'failed';
-    }
+    // Always classify the resolved job itself so a completed/successful job
+    // inside an in-progress run is not treated as in-progress, and a failed job
+    // inside a cancelled run is not hidden.
+    Object.assign(candidate, classifyRun(match));
   }
 }
 

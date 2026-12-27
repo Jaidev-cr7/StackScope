@@ -17,6 +17,7 @@
 // therefore resumable and, because the events are rows rather than in-memory
 // messages, it survives a server restart.
 import { Router } from 'express';
+import rateLimit from 'express-rate-limit';
 import { z } from 'zod';
 
 import { getDb } from '../db/index.js';
@@ -247,13 +248,54 @@ const POLL_INTERVAL_MS = 700;
 const HEARTBEAT_MS = 15_000;
 const DEFAULT_MAX_SSE_PER_USER = 10;
 const DEFAULT_MAX_SSE_GLOBAL = 200;
+const MAX_IN_FLIGHT_IMPORTS_PER_USER = 2;
 
-export function runRoutes({ db = getDb(), client = null, sseLimits = {} } = {}) {
+function countActiveRuns(db, userId) {
+  return (
+    db
+      .prepare(
+        `SELECT COUNT(*) AS count FROM runs
+         WHERE user_id = ? AND state NOT IN ('COMPLETED', 'FAILED', 'CANCELLED', 'TRACKING_EXPIRED')`,
+      )
+      .get(userId)?.count ?? 0
+  );
+}
+
+export function createRunLimiters({
+  create = config.isTest ? 1000 : 30,
+  revalidate = config.isTest ? 1000 : 20,
+} = {}) {
+  return {
+    createRunLimiter: rateLimit({
+      windowMs: 60 * 1000,
+      limit: create,
+      keyGenerator: (req) => req.userId ?? req.ip,
+      standardHeaders: 'draft-7',
+      legacyHeaders: false,
+      message: { error: 'too_many_requests', message: 'Too many runs created. Try again shortly.' },
+    }),
+    revalidateLimiter: rateLimit({
+      windowMs: 60 * 1000,
+      limit: revalidate,
+      keyGenerator: (req) => req.userId ?? req.ip,
+      standardHeaders: 'draft-7',
+      legacyHeaders: false,
+      message: { error: 'too_many_requests', message: 'Too many revalidation requests. Try again shortly.' },
+    }),
+  };
+}
+
+export function runRoutes({ db = getDb(), client = null, sseLimits = {}, limiters } = {}) {
   const router = Router();
   const maxPerUser = sseLimits.perUser ?? DEFAULT_MAX_SSE_PER_USER;
   const maxGlobal = sseLimits.global ?? DEFAULT_MAX_SSE_GLOBAL;
   const activeStreamsByUser = new Map();
+  const inFlightImportsByUser = new Map();
   let activeStreamsTotal = 0;
+
+  const defaultLimiters = createRunLimiters();
+  const createRunLimiter = limiters?.createRunLimiter ?? defaultLimiters.createRunLimiter;
+  const revalidateLimiter = limiters?.revalidateLimiter ?? defaultLimiters.revalidateLimiter;
 
   router.use(requireAuth(db));
 
@@ -276,7 +318,7 @@ export function runRoutes({ db = getDb(), client = null, sseLimits = {} } = {}) 
     res.json({ runs: rows.map(runs.toPublicRun), total, limit, offset });
   });
 
-  router.post('/', asyncHandler(async (req, res, next) => {
+  router.post('/', createRunLimiter, asyncHandler(async (req, res, next) => {
     try {
       const parsed = createRunSchema.safeParse(req.body ?? {});
       if (!parsed.success) {
@@ -284,12 +326,7 @@ export function runRoutes({ db = getDb(), client = null, sseLimits = {} } = {}) 
       }
 
       // --- the source ------------------------------------------------------------
-      const activeCount = db
-        .prepare(
-          `SELECT COUNT(*) AS count FROM runs
-           WHERE user_id = ? AND state NOT IN ('COMPLETED', 'FAILED', 'CANCELLED', 'TRACKING_EXPIRED')`,
-        )
-        .get(req.userId)?.count ?? 0;
+      const activeCount = countActiveRuns(db, req.userId);
       if (activeCount >= config.quotas.maxActiveRunsPerUser) {
         return res.status(429).json({
           error: 'quota_exceeded',
@@ -310,40 +347,54 @@ export function runRoutes({ db = getDb(), client = null, sseLimits = {} } = {}) 
       let repositoryContext = {};
 
       if (parsed.data.repositoryUrl || parsed.data.runUrl) {
-        // --- Repository Mode --------------------------------------------------
-        // The link is resolved first, so the user can be told what is there
-        // before anything is downloaded. The candidate the user picked is
-        // the one that is imported - never one the server picked for them.
-        const resolution = await resolveRepositorySelection({
-          db,
-          userId: req.userId,
-          repositoryUrl: parsed.data.repositoryUrl ?? parsed.data.runUrl,
-          direct: Boolean(parsed.data.runUrl),
-          jobId: parsed.data.jobId,
-          page: parsed.data.page,
-          runId: parsed.data.runId ?? null,
-          client,
-        });
-        imported = resolution.imported;
-        repositoryId = resolution.repositoryId;
-        trackedRun = resolution.tracking;
-        repositoryContext = {
-          githubRepositoryId: resolution.repository.github_repository_id,
-          githubInstanceId: resolution.repository.instance_id,
-          sourceContext: resolution.sourceContext,
-        };
-        jobPayload = imported
-          ? {
-              owner: imported.owner,
-              repo: imported.repo,
-              workflowRunId: imported.workflowRunId,
-            }
-          : {
-              owner: trackedRun.owner,
-              repo: trackedRun.repo,
-              workflowRunId: trackedRun.workflowRunId,
-              instanceId: trackedRun.instanceId,
-            };
+        const currentImports = inFlightImportsByUser.get(req.userId) ?? 0;
+        if (currentImports >= MAX_IN_FLIGHT_IMPORTS_PER_USER) {
+          return res.status(429).json({
+            error: 'too_many_imports',
+            message: 'Too many concurrent GitHub imports in progress. Wait for one to finish before starting another.',
+          });
+        }
+        inFlightImportsByUser.set(req.userId, currentImports + 1);
+        try {
+          // --- Repository Mode --------------------------------------------------
+          // The link is resolved first, so the user can be told what is there
+          // before anything is downloaded. The candidate the user picked is
+          // the one that is imported - never one the server picked for them.
+          const resolution = await resolveRepositorySelection({
+            db,
+            userId: req.userId,
+            repositoryUrl: parsed.data.repositoryUrl ?? parsed.data.runUrl,
+            direct: Boolean(parsed.data.runUrl),
+            jobId: parsed.data.jobId,
+            page: parsed.data.page,
+            runId: parsed.data.runId ?? null,
+            client,
+          });
+          imported = resolution.imported;
+          repositoryId = resolution.repositoryId;
+          trackedRun = resolution.tracking;
+          repositoryContext = {
+            githubRepositoryId: resolution.repository.github_repository_id,
+            githubInstanceId: resolution.repository.instance_id,
+            sourceContext: resolution.sourceContext,
+          };
+          jobPayload = imported
+            ? {
+                owner: imported.owner,
+                repo: imported.repo,
+                workflowRunId: imported.workflowRunId,
+              }
+            : {
+                owner: trackedRun.owner,
+                repo: trackedRun.repo,
+                workflowRunId: trackedRun.workflowRunId,
+                instanceId: trackedRun.instanceId,
+              };
+        } finally {
+          const remaining = (inFlightImportsByUser.get(req.userId) ?? 1) - 1;
+          if (remaining <= 0) inFlightImportsByUser.delete(req.userId);
+          else inFlightImportsByUser.set(req.userId, remaining);
+        }
       } else {
         fixture = await findFixture(parsed.data.fixtureId);
         if (!fixture) {
@@ -354,6 +405,17 @@ export function runRoutes({ db = getDb(), client = null, sseLimits = {} } = {}) 
 
       try {
       run = db.transaction(() => {
+            // Re-check quota inside the immediate write transaction so
+            // concurrent requests cannot race past maxActiveRunsPerUser.
+            const currentActive = countActiveRuns(db, req.userId);
+            if (currentActive >= config.quotas.maxActiveRunsPerUser) {
+              throw new ApiError(
+                429,
+                'quota_exceeded',
+                `You already have ${currentActive} active investigations. Wait for one to finish before starting another.`,
+              );
+            }
+
             if (!run && fixture) {
               run = runs.createRun(db, {
                 userId: req.userId,
@@ -544,7 +606,7 @@ export function runRoutes({ db = getDb(), client = null, sseLimits = {} } = {}) 
     res.json({ run: runs.toPublicRun(runs.getRun(db, req.userId, req.run.id)) });
   });
 
-  router.post('/:runId/revalidate', loadOwnedRun(db), (req, res) => {
+  router.post('/:runId/revalidate', revalidateLimiter, loadOwnedRun(db), (req, res) => {
     const runId = req.run.id;
     const run = db.transaction(() => {
       const current = runs.getRun(db, req.userId, runId);
@@ -557,6 +619,14 @@ export function runRoutes({ db = getDb(), client = null, sseLimits = {} } = {}) 
       if (current.source_type === 'github' && !current.tracking &&
           !fromJson(current.source_context_json)?.workflow) {
         throw new ApiError(409, 'source_unavailable', 'This older investigation could not recover its original source.');
+      }
+      const activeCount = countActiveRuns(db, req.userId);
+      if (activeCount >= config.quotas.maxActiveRunsPerUser) {
+        throw new ApiError(
+          429,
+          'quota_exceeded',
+          `You already have ${activeCount} active investigations. Wait for one to finish before starting another.`,
+        );
       }
       runs.updateRunState(db, req.userId, runId, 'QUEUED', { revalidation: true });
       runs.setValidation(db, req.userId, runId, 'PENDING');

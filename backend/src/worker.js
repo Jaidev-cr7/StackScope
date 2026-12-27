@@ -269,7 +269,7 @@ export async function investigateRun(db, { runId, userId, overrides = {}, lease 
           `No captured log for "${sourceRef}". Run "npm run fixtures:capture" to generate it.`,
         );
       }
-    } else if (importedLog?.detail) {
+    } else if (!logText && importedLog?.detail) {
       logText = importedLog.detail;
     }
     if (!logText) {
@@ -320,7 +320,15 @@ export async function investigateRun(db, { runId, userId, overrides = {}, lease 
     // has the same layout, so both roots are offered and the frames come out
     // repository-relative.
     assertLeaseHeld(db, lease);
-    const analysis = analyzeFailure(logText, { roots: [sourceDir, workspace.repo] });
+    const analysisRoots = [sourceDir, workspace.repo];
+    if (run.source_type === 'github' && typeof run.repository === 'string') {
+      const repoName = run.repository.split('/')[1];
+      if (repoName) {
+        analysisRoots.push(`/home/runner/work/${repoName}/${repoName}`);
+      }
+      analysisRoots.push('/github/workspace');
+    }
+    const analysis = analyzeFailure(logText, { roots: analysisRoots });
     record(db, {
       runId,
       userId,
@@ -397,10 +405,24 @@ export async function investigateRun(db, { runId, userId, overrides = {}, lease 
     const evidence = await validateCitations(citations, { checkoutRoot: workspace.repo });
     assertLeaseHeld(db, lease);
 
+    const rawConfidence = Number.isFinite(Number(diagnosis.confidence)) ? Number(diagnosis.confidence) : 0;
+    let calibratedConfidence = rawConfidence;
+    if (!evidence.supported) {
+      calibratedConfidence = Math.min(calibratedConfidence, 0.3);
+    } else if (evidence.validCount < evidence.total) {
+      calibratedConfidence = Math.min(calibratedConfidence, 0.6);
+    }
+
+    const verifiedCitations = evidence.results
+      .filter((result) => result.status === 'SUPPORTED')
+      .map((result) => result.citation);
+
     const stored = {
       ...diagnosis,
+      confidence: calibratedConfidence,
       evidence: {
         supported: evidence.supported,
+        allSupported: evidence.allSupported,
         validCount: evidence.validCount,
         total: evidence.total,
         results: evidence.results.map((result) => ({
@@ -522,7 +544,7 @@ export async function investigateRun(db, { runId, userId, overrides = {}, lease 
           status: verification.status,
           reason: verification.reason,
           runner: verification.runner,
-          citations: stored.citations,
+          citations: verifiedCitations,
         });
         patches.updatePatchVerification(db, patchRecord.id, {
           status: verification.status,
@@ -566,7 +588,7 @@ export async function investigateRun(db, { runId, userId, overrides = {}, lease 
           status: 'UNVERIFIED',
           reason: reasonFor('NO_PATCH'),
           runner: 'none',
-          citations: stored.citations,
+          citations: verifiedCitations,
         });
       });
     }

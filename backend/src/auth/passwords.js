@@ -17,6 +17,7 @@ export const COST = SCRYPT_PARAMS.N;
 
 const SALT_BYTES = 16;
 const MAX_CONCURRENT_SCRYPT = 8;
+export const MAX_SCRYPT_QUEUE = 64;
 
 let activeDerivations = 0;
 const waitQueue = [];
@@ -38,8 +39,16 @@ function runLimited(task) {
         },
       );
     };
-    if (activeDerivations < MAX_CONCURRENT_SCRYPT) start();
-    else waitQueue.push(start);
+    if (activeDerivations < MAX_CONCURRENT_SCRYPT) {
+      start();
+    } else if (waitQueue.length >= MAX_SCRYPT_QUEUE) {
+      const error = new Error('Authentication service is temporarily overloaded. Try again shortly.');
+      error.code = 'AUTH_OVERLOADED';
+      error.status = 503;
+      reject(error);
+    } else {
+      waitQueue.push(start);
+    }
   });
 }
 
@@ -129,7 +138,8 @@ export async function verifyPassword(plain, hash) {
     try {
       const derived = await deriveScryptAsync(plain, parsed.salt, parsed);
       return derived.length === parsed.key.length && timingSafeEqual(derived, parsed.key);
-    } catch {
+    } catch (error) {
+      if (error?.code === 'AUTH_OVERLOADED') throw error;
       return false;
     }
   }

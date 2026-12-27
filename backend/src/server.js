@@ -15,14 +15,65 @@
 //     untrusted code on the host.
 //   - Recovery. A worker that was killed mid-job leaves a lease behind, and a
 //     run left in a non-terminal state would otherwise stay that way forever.
+import path from 'node:path';
 import { config } from './config.js';
 import { logger } from './logger.js';
 import { getDb, closeDb } from './db/index.js';
 import { createApp } from './app.js';
 import { startWorker } from './worker.js';
 import { selectRuntime } from './runner/isolate.js';
-import { reclaimOrphanWorkspaces } from './sandbox/workspace.js';
+import { WORKSPACE_PREFIX, reclaimOrphanWorkspaces } from './sandbox/workspace.js';
 import * as jobs from './db/repos/jobs.js';
+
+/**
+ * Collect workspace ids referenced by non-terminal runs so startup orphan
+ * reclamation never deletes a checkout that an active or queued run still needs.
+ */
+export function collectLiveWorkspaceIds(db, sandboxRoot = config.sandboxRoot) {
+  const liveIds = new Set();
+  const resolvedRoot = path.resolve(sandboxRoot);
+
+  const addFromPath = (candidate) => {
+    if (typeof candidate !== 'string' || !candidate) return;
+    const resolved = path.resolve(candidate);
+    const rel = path.relative(resolvedRoot, resolved);
+    if (rel && !rel.startsWith('..') && !path.isAbsolute(rel)) {
+      const firstSegment = rel.split(path.sep)[0];
+      if (firstSegment && firstSegment.startsWith(WORKSPACE_PREFIX)) {
+        liveIds.add(firstSegment);
+        return;
+      }
+    }
+    for (const part of [path.basename(candidate), path.basename(path.dirname(candidate))]) {
+      if (part && part.startsWith(WORKSPACE_PREFIX)) {
+        liveIds.add(part);
+        return;
+      }
+    }
+  };
+
+  const runRows = db
+    .prepare(
+      `SELECT checkout_path FROM runs
+       WHERE state NOT IN ('COMPLETED', 'FAILED', 'CANCELLED', 'TRACKING_EXPIRED')
+         AND checkout_path IS NOT NULL`,
+    )
+    .all();
+  for (const row of runRows) addFromPath(row.checkout_path);
+
+  const stepRows = db
+    .prepare(
+      `SELECT s.detail FROM steps s
+       JOIN runs r ON r.id = s.run_id
+       WHERE r.state NOT IN ('COMPLETED', 'FAILED', 'CANCELLED', 'TRACKING_EXPIRED')
+         AND s.kind = 'imported_source'
+         AND s.detail IS NOT NULL`,
+    )
+    .all();
+  for (const row of stepRows) addFromPath(row.detail);
+
+  return liveIds;
+}
 
 /**
  * Check that the environment can actually do what it says it will do.
@@ -65,7 +116,8 @@ export async function startServer({ port = config.port, db = getDb() } = {}) {
 
   // Reclaim any orphaned sandbox workspaces left behind by a hard crash.
   try {
-    const reclaimed = await reclaimOrphanWorkspaces({ root: config.sandboxRoot });
+    const liveWorkspaceIds = collectLiveWorkspaceIds(db, config.sandboxRoot);
+    const reclaimed = await reclaimOrphanWorkspaces(liveWorkspaceIds, config.sandboxRoot);
     if (reclaimed > 0) {
       logger.info({ reclaimed }, 'reclaimed orphaned sandbox workspaces');
     }
